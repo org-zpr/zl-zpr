@@ -211,6 +211,7 @@ impl WriteTo<v1::packet_desc::Builder<'_>> for PacketDesc {
         bldr.set_protocol(self.protocol());
         bldr.set_source_port(self.source_port());
         bldr.set_dest_port(self.dest_port());
+        bldr.set_opening(self.opening());
         match self.comm_flags {
             CommFlag::BiDirectional => bldr.set_comm_type(v1::CommType::Bidirectional),
             CommFlag::UniDirectional => bldr.set_comm_type(v1::CommType::Unidirectional),

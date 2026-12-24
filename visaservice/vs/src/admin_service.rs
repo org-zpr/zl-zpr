@@ -2549,6 +2549,46 @@ pub(crate) mod tests {
         assert_eq!(records[1]["dest_port"], 0);
     }
 
+    /// A packet that opens a connection from a service's port to a port no rule opens
+    /// is denied, and the denial is reported.
+    #[tokio::test]
+    async fn test_get_denies_reports_an_opening_from_a_service_port() {
+        use crate::test_helpers::{build_ssh_and_web_asm, web_to_ssh_packet};
+        use crate::visareq_worker::{VisaDecision, launch_arena, request_visa_wait_response};
+
+        let (vreq_tx, vreq_rx) = tokio::sync::mpsc::channel(8);
+        let (asm, node) = build_ssh_and_web_asm(Some(vreq_tx)).await;
+        asm.policy_mgr
+            .update_policy_from_container_bytes(
+                crate::test_helpers::make_allow_policy_for_tcp_service("svc:web", 80),
+            )
+            .await
+            .unwrap();
+        let arena = tokio::spawn(launch_arena(asm.clone(), vreq_rx, 1));
+
+        let decision = request_visa_wait_response(
+            &asm,
+            &node,
+            web_to_ssh_packet(true),
+            asm.journal.mark.read(),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        arena.abort();
+        assert!(matches!(decision, VisaDecision::Deny(DenyCode::NoMatch)));
+
+        let api_key = setup_test_api_r_key(&asm);
+        let (status, denies) = fetch_denies(&asm, &api_key, "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(denies.len(), 1);
+        let packet = web_to_ssh_packet(true).five_tuple;
+        assert_eq!(denies[0].source_addr, packet.source_addr);
+        assert_eq!(denies[0].dest_addr, packet.dest_addr);
+        assert_eq!(denies[0].dest_port, packet.dest_port);
+        assert_eq!(denies[0].deny_code, "NoMatch");
+    }
+
     #[tokio::test]
     async fn test_get_denies_since_and_limit() {
         let asm = Arc::new(new_assembly_for_tests(None).await);

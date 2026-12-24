@@ -681,7 +681,8 @@ mod tests {
     }
 
     /// A full TCP visa `id` from `src:sport` to `dst:dport`, forwarding to
-    /// `next_hop` if given.
+    /// `next_hop` if given. Like the visa service, it gives the visa from
+    /// the wildcard port the client's role and the one to it the server's.
     fn tcp_visa(
         id: VisaId,
         (src, sport): (IpAddr, u16),
@@ -700,7 +701,11 @@ mod tests {
                 pep: DockPepType::TCP(TcpUdpPep {
                     source_port: sport,
                     dest_port: dport,
-                    endpoint: EndpointT::Any,
+                    endpoint: if sport == 0 {
+                        EndpointT::Client
+                    } else {
+                        EndpointT::Server
+                    },
                 }),
             }),
             fwd_pep: next_hop.map(|next_hop| FwdPep {
@@ -1205,7 +1210,7 @@ mod tests {
                     assert_eq!(visa_table.successor_of(FWD_ID), Some(J5A_ID));
                     assert_eq!(
                         visa_table
-                            .match_traffic(&asm.peer_table, &vs_api_packet, SystemTime::now())
+                            .match_traffic(&asm.peer_table, &vs_api_packet, true, SystemTime::now())
                             .0,
                         Some(J5A_ID)
                     );
@@ -1218,7 +1223,7 @@ mod tests {
                     asm.visa_table
                         .write()
                         .unwrap()
-                        .match_traffic(&asm.peer_table, &vs_api_packet, SystemTime::now())
+                        .match_traffic(&asm.peer_table, &vs_api_packet, true, SystemTime::now())
                         .0,
                     Some(J5A_ID)
                 );

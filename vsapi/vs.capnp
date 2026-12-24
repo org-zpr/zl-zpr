@@ -699,6 +699,9 @@ struct PacketDesc {
   sourcePort @3 :UInt16; # or ICMP type
   destPort   @4 :UInt16; # or ICMP code
   commType   @5 :CommType;
+  opening    @6 :Bool;   # the packet opens a TCP connection: SYN set, ACK not set.
+                         # False for every other packet, and from a node that does not
+                         # set it. Reported by the node, so a hint, not a proof.
 }
 
 enum CommType {

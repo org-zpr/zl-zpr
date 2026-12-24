@@ -15,6 +15,8 @@ pub struct PacketDesc {
     pub five_tuple: VsapiFiveTuple,
     /// TODO: Can multiple flags be passed with the PacketDesc?
     pub comm_flags: CommFlag,
+    /// See [PacketDesc::opening].
+    pub opening: bool,
 }
 
 /// Special hint that is passed with a [PacketDesc].
@@ -102,6 +104,7 @@ impl PacketDesc {
                 dest_port,
             ),
             comm_flags: CommFlag::BiDirectional,
+            opening: false,
         })
     }
 
@@ -122,6 +125,7 @@ impl PacketDesc {
                 dest_port,
             ),
             comm_flags: CommFlag::BiDirectional,
+            opening: false,
         })
     }
 
@@ -146,6 +150,7 @@ impl PacketDesc {
                 icmp_code as u16,
             ),
             comm_flags: CommFlag::UniDirectional,
+            opening: false,
         })
     }
 
@@ -165,6 +170,7 @@ impl PacketDesc {
                 dest_port,
             ),
             comm_flags: CommFlag::BiDirectional,
+            opening: false,
         })
     }
 
@@ -184,6 +190,7 @@ impl PacketDesc {
                 dest_port,
             ),
             comm_flags: CommFlag::BiDirectional,
+            opening: false,
         })
     }
 
@@ -207,6 +214,7 @@ impl PacketDesc {
                 icmp_code as u16,
             ),
             comm_flags: CommFlag::UniDirectional,
+            opening: false,
         })
     }
 
@@ -234,6 +242,12 @@ impl PacketDesc {
     /// Get the L4 protocol number.
     pub fn protocol(&self) -> VsapiIpProtocol {
         self.five_tuple.l4_protocol
+    }
+    /// Whether the packet opens a TCP connection: protocol TCP, SYN set, ACK
+    /// not set. The requesting node reports this from the packet's own
+    /// headers. The constructors set it to false.
+    pub fn opening(&self) -> bool {
+        self.opening
     }
 }
 
@@ -283,6 +297,73 @@ impl TryFrom<v1::packet_desc::Reader<'_>> for PacketDesc {
                 dest_port,
             ),
             comm_flags,
+            opening: reader.get_opening(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::write_to::WriteTo;
+
+    /// Encode a PacketDesc with the production writer and decode it with the
+    /// production reader.
+    fn round_trip(pdesc: &PacketDesc) -> PacketDesc {
+        let mut msg = capnp::message::Builder::new_default();
+        pdesc.write_to(&mut msg.init_root::<v1::packet_desc::Builder<'_>>());
+        let reader: v1::packet_desc::Reader<'_> = msg.get_root_as_reader().unwrap();
+        PacketDesc::try_from(reader).expect("a written packet description must decode")
+    }
+
+    /// Both values of `opening` survive the trip, and the other fields are
+    /// not disturbed by it.
+    #[test]
+    fn test_opening_round_trips() {
+        for opening in [false, true] {
+            let mut pdesc = PacketDesc::new_tcp("fd5a::1", "fd5a::2", 40000, 443).unwrap();
+            pdesc.opening = opening;
+
+            let decoded = round_trip(&pdesc);
+
+            assert_eq!(decoded.opening(), opening);
+            assert_eq!(decoded.source_addr(), pdesc.source_addr());
+            assert_eq!(decoded.dest_addr(), pdesc.dest_addr());
+            assert_eq!(decoded.protocol(), vsapi_ip_number::TCP);
+            assert_eq!(decoded.source_port(), 40000);
+            assert_eq!(decoded.dest_port(), 443);
+            assert_eq!(decoded.comm_flags, CommFlag::BiDirectional);
+        }
+    }
+
+    /// A message whose sender never set the field decodes as not opening.
+    #[test]
+    fn test_unset_opening_decodes_as_false() {
+        let mut msg = capnp::message::Builder::new_default();
+        {
+            let mut root: v1::packet_desc::Builder<'_> = msg.init_root();
+            let addr: IpAddr = "fd5a::1".parse().unwrap();
+            addr.write_to(&mut root.reborrow().init_source_addr());
+            addr.write_to(&mut root.reborrow().init_dest_addr());
+        }
+        let reader: v1::packet_desc::Reader<'_> = msg.get_root_as_reader().unwrap();
+        assert!(!PacketDesc::try_from(reader).unwrap().opening());
+    }
+
+    /// No constructor claims that its packet opens a connection.
+    #[test]
+    fn test_constructors_default_to_not_opening() {
+        let (src, dst) = ("fd5a::1", "fd5a::2");
+        let (src_addr, dst_addr) = (src.parse().unwrap(), dst.parse().unwrap());
+        for pdesc in [
+            PacketDesc::new_tcp(src, dst, 1, 2),
+            PacketDesc::new_udp(src, dst, 1, 2),
+            PacketDesc::new_icmp(src, dst, 128, 0),
+            PacketDesc::new_tcp_with_addr(src_addr, dst_addr, 1, 2),
+            PacketDesc::new_udp_with_addr(src_addr, dst_addr, 1, 2),
+            PacketDesc::new_icmp_with_addr(src_addr, dst_addr, 128, 0),
+        ] {
+            assert!(!pdesc.unwrap().opening());
+        }
     }
 }

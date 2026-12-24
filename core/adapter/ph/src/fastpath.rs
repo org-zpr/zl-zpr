@@ -284,7 +284,7 @@ impl FastpathWorker {
         };
 
         match classification {
-            ClassifierResult::OK | ClassifierResult::UnclassifiedL4 => (),
+            ClassifierResult::OK { .. } | ClassifierResult::UnclassifiedL4 => (),
 
             ClassifierResult::FirstFragment | ClassifierResult::SubsequentFragment => {
                 // TODO: handle fragments!
@@ -304,6 +304,19 @@ impl FastpathWorker {
             error!(target: DATAPATH,"Packet dropped becuase TTL reached 0");
             self.drop_and_count(pkt, FastpathCounterType::TtlExpired);
             return;
+        }
+
+        // The receiving Zode drops a packet that opens a TCP connection on a
+        // stream for replies. So such a packet ends a reply entry left by an
+        // earlier connection with the same addresses and ports, finds no
+        // entry below, and is bound as a new flow (zl-zipline#384). If a
+        // reply's pending bind completes between this step and the lookup
+        // below, this one packet is still lost, and TCP's retry ends the entry.
+        if classification.is_opening() {
+            let five_tuple = pkt.metadata().five_tuple();
+            if self.asm.elt.remove_active_reply(five_tuple) {
+                debug!(target: DATAPATH, "TCP opening ends the reply stream entry for {five_tuple}");
+            }
         }
 
         self.actor_output_post_classify(pkt, /* allow_bind_request */ true);
@@ -688,16 +701,86 @@ impl FastpathWorker {
         }
 
         // Deliver only what this stream's classifier admits (see above).
-        if !pep
+        let Some((five_tuple, classification)) = pep
             .tc
             .classify_packet(pep.tc.five_tuple().l3_type, pkt.body())
-        {
+        else {
             drop(pep);
             return self.drop_and_count(pkt, FastpathCounterType::ClassifierMismatch);
+        };
+
+        // Lock order: the DLT guard is released before `reply_refusal` takes
+        // an ELT guard, so the two are never held together.
+        let is_request = pep.tc.is_request();
+        drop(pep);
+
+        // Every stream not marked as for requests gets the reply checks.
+        if !is_request && let Some(reason) = self.reply_refusal(&five_tuple, &classification) {
+            return self.drop_and_count(pkt, reason);
+        }
+
+        // Every check has passed. Record a UDP request before it is delivered,
+        // so that the bind of its reply finds it (zl-zipline#384). Keep this
+        // last: a dropped packet must never be recorded.
+        if is_request && five_tuple.l4_protocol == net_defs::ip_number::UDP {
+            self.asm.received_udp_requests.record(&five_tuple);
         }
 
         // queue decapsulated packet for send to actor
         self.actor_input_q.push(pkt);
+    }
+
+    /// Why a packet from a stream for replies must not be delivered, or
+    /// `None` if it may be.  `five_tuple` and `classification` are the
+    /// packet's own ([crate::tc::Ip5TupleTc::classify_packet]).
+    ///
+    /// A visa for replies lets a service answer its clients, on any client
+    /// port.  This check, on the receiving host, is what limits it to
+    /// answers, whatever the sending Zode does:
+    /// - TCP: a packet that opens a connection is refused.  No state is
+    ///   kept, so an idle connection is not affected.
+    /// - UDP: a packet is refused unless this host has a stream bound under
+    ///   an unexpired visa for requests for exactly the reverse flow
+    ///   ([FastpathWorker::has_live_request]).
+    ///
+    /// Other protocols, ICMP among them, have no role and are not checked.
+    fn reply_refusal(
+        &self,
+        five_tuple: &crate::defs::FiveTuple,
+        classification: &ClassifierResult,
+    ) -> Option<FastpathCounterType> {
+        match five_tuple.l4_protocol {
+            net_defs::ip_number::TCP if classification.is_opening() => {
+                Some(FastpathCounterType::ReplyStreamTcpOpening)
+            }
+            net_defs::ip_number::UDP if !self.has_live_request(&five_tuple.reverse()) => {
+                Some(FastpathCounterType::ReplyStreamUdpUnrequested)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this host has a stream bound under an unexpired visa for
+    /// requests for exactly the flow `five_tuple`.
+    ///
+    /// The expiry is read from the stream's PFT entry, as
+    /// [FastpathWorker::forward] does for each packet sent on it: an ELT entry
+    /// outlives its visa until the sweep withdraws the stream, and the sweep
+    /// enforces nothing (zl-zipline#274).
+    fn has_live_request(&self, five_tuple: &crate::defs::FiveTuple) -> bool {
+        // No ELT guard is held past this line.
+        let Some(stream_id) = self.asm.elt.active_request_stream(five_tuple) else {
+            return false;
+        };
+        self.asm
+            .peer_table
+            .get(LOCAL_ACTOR_LINK_ID)
+            .is_some_and(|actor| {
+                actor
+                    .pft
+                    .get(stream_id)
+                    .is_some_and(|pep| self.now_ms < pep.target().0)
+            })
     }
 
     /// Egress a ZDP packet on the given link ID, according to the given ZPI.
@@ -2130,7 +2213,7 @@ mod test {
         };
         let tether_id = asm
             .dlt
-            .insert(DltPep::new(crate::tc::Ip5TupleTc::new(tcp), None))
+            .insert(DltPep::new(crate::tc::Ip5TupleTc::new(tcp, false), None))
             .unwrap();
         let mut worker = test_worker(asm);
 
@@ -2159,7 +2242,7 @@ mod test {
         use crate::adapter_tables::test::remove_and_free_slot;
         use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
         let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
-        let pep = || DltPep::new(crate::tc::Ip5TupleTc::new(Default::default()), None);
+        let pep = || DltPep::new(crate::tc::Ip5TupleTc::new(Default::default(), false), None);
         let stale_id = asm.dlt.insert(pep()).unwrap();
         remove_and_free_slot(&asm.dlt, stale_id);
         let new_id = asm.dlt.insert(pep()).unwrap();
@@ -2179,6 +2262,32 @@ mod test {
             1
         );
         assert!(worker.actor_input_q.is_empty(), "nothing is delivered");
+    }
+
+    /// The packet `body` of flow `five_tuple` as the sending adapter seals it
+    /// (`actor_output_post_classify`): the MICV over the uncompressed packet,
+    /// then compression, the MAC and the A2A header.
+    fn seal(
+        body: &[u8],
+        five_tuple: &crate::defs::FiveTuple,
+        compression_mode: zpr::packet_info::CompressionMode,
+        micv_key: &[u8; blake3::KEY_LEN],
+    ) -> Packet {
+        let mut pkt = Packet::new(
+            Box::new([0u8; PACKET_BUFFER_SIZE]),
+            config::DEFAULT_MESSAGE_HEADROOM,
+        );
+        pkt.put(body);
+        let micv = blake3::keyed_hash(micv_key, pkt.body());
+        compress::compress(
+            compression_mode,
+            five_tuple.l3_type,
+            five_tuple.l4_protocol,
+            &mut pkt,
+        );
+        pkt.put(&micv.as_bytes()[..zdp::ZDP_A2A_MAC_SIZE]);
+        pkt.alloc_zeroed_header::<zdp::ZdpA2aHeader>().a2a_said = 0;
+        pkt
     }
 
     /// zl-zipline#283: DLT IDs have no quarantine, so a packet sent on a
@@ -2219,33 +2328,14 @@ mod test {
         // Both bindings have the same A2A peer, so the same MICV key.
         let peer = x25519_dalek::PublicKey::from(&x25519_dalek::ReusableSecret::random());
         let old_pep = DltPep::new(
-            Ip5TupleTc::new(old_tuple),
+            Ip5TupleTc::new(old_tuple, false),
             Some(asm.a2a_dh_keypair.diffie_hellman(&peer)),
         );
         let micv_key = old_pep.a2a_micv_key.unwrap();
         let compression_mode = old_pep.tc.compression_mode();
         let tether_id = asm.dlt.insert(old_pep).unwrap();
 
-        // The packet as the sending adapter seals it for the old binding
-        // (`actor_output_post_classify`): the MICV over the uncompressed
-        // packet, then compression, the MAC and the A2A header.
-        let sealed = || {
-            let mut pkt = Packet::new(
-                Box::new([0u8; PACKET_BUFFER_SIZE]),
-                config::DEFAULT_MESSAGE_HEADROOM,
-            );
-            pkt.put(*body);
-            let micv = blake3::keyed_hash(&micv_key, pkt.body());
-            compress::compress(
-                compression_mode,
-                old_tuple.l3_type,
-                old_tuple.l4_protocol,
-                &mut pkt,
-            );
-            pkt.put(&micv.as_bytes()[..zdp::ZDP_A2A_MAC_SIZE]);
-            pkt.alloc_zeroed_header::<zdp::ZdpA2aHeader>().a2a_said = 0;
-            pkt
-        };
+        let sealed = || seal(body, &old_tuple, compression_mode, &micv_key);
 
         // Control: on its own binding the packet is delivered.
         let mut worker = test_worker(asm.clone());
@@ -2264,7 +2354,7 @@ mod test {
             .test_set_generation(slot, DltSlotIds::MAX_GENERATION);
         remove_and_free_slot(&asm.dlt, tether_id);
         let new_pep = DltPep::new(
-            Ip5TupleTc::new(new_tuple(&old_tuple)),
+            Ip5TupleTc::new(new_tuple(&old_tuple), false),
             Some(asm.a2a_dh_keypair.diffie_hellman(&peer)),
         );
         assert_eq!(
@@ -2372,7 +2462,7 @@ mod test {
             classifier::classify(metadata.five_tuple_mut(), pkt_body).unwrap();
             let tuple = *pkt.metadata().five_tuple();
             let pep = DltPep::new(
-                Ip5TupleTc::new(tuple),
+                Ip5TupleTc::new(tuple, false),
                 Some(asm.a2a_dh_keypair.diffie_hellman(&peer)),
             );
             let micv_key = pep.a2a_micv_key.unwrap();
@@ -2418,6 +2508,645 @@ mod test {
                 worker.actor_input_q.is_empty(),
                 "{desc}: nothing is delivered"
             );
+        }
+    }
+
+    // ---- A visa's role: replies only on a stream for replies (zl-zipline#384) ----
+
+    /// The TCP flag bits the role tests use.
+    mod tcp_flags {
+        pub const FIN: u8 = 0x01;
+        pub const SYN: u8 = 0x02;
+        pub const RST: u8 = 0x04;
+        pub const PSH: u8 = 0x08;
+        pub const ACK: u8 = 0x10;
+    }
+
+    /// The port of the service in the role tests, and the port its client
+    /// sends from.
+    const SERVICE_PORT: u16 = 53;
+    const CLIENT_PORT: u16 = 40000;
+
+    /// A flow from the service to its client, the direction of a reply.
+    fn service_to_client(
+        l3_type: L3Type,
+        l4_protocol: net_defs::IpProtocol,
+    ) -> crate::defs::FiveTuple {
+        let (service, client) = match l3_type {
+            L3Type::Ipv4 => ([10, 0, 0, 1].into(), [10, 0, 0, 2].into()),
+            _ => ([0xfd; 16].into(), [0xfc; 16].into()),
+        };
+        crate::defs::FiveTuple::new(
+            l3_type,
+            service,
+            client,
+            l4_protocol,
+            SERVICE_PORT,
+            CLIENT_PORT,
+        )
+    }
+
+    /// An IP packet of the flow `ft`, with valid checksums. `tcp_flags` is
+    /// used only if the flow is TCP; a UDP packet has a 4-byte payload.
+    fn packet_of_flow(ft: &crate::defs::FiveTuple, tcp_flags: u8) -> Vec<u8> {
+        let mut l4 = Vec::new();
+        l4.extend_from_slice(&ft.src_port.to_be_bytes());
+        l4.extend_from_slice(&ft.dst_port.to_be_bytes());
+        let checksum_at = if ft.l4_protocol == net_defs::ip_number::TCP {
+            // Sequence and acknowledgement numbers, a 20-byte header, flags,
+            // window, checksum, urgent pointer.
+            l4.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 0x50, tcp_flags]);
+            l4.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]);
+            16
+        } else {
+            // Length, checksum, payload.
+            l4.extend_from_slice(&[0, 12, 0, 0, 1, 2, 3, 4]);
+            6
+        };
+        let l4_len = l4.len() as u8;
+
+        let is_v4 = ft.l3_type == L3Type::Ipv4;
+        let addresses = if is_v4 {
+            [ft.src_address.read_as_v4(), ft.dst_address.read_as_v4()].concat()
+        } else {
+            [ft.src_address.v6, ft.dst_address.v6].concat()
+        };
+        // The pseudo-header sums to the same value for IPv4 and IPv6.
+        let pseudo_header = [&addresses[..], &[0, ft.l4_protocol, 0, l4_len], &l4].concat();
+        let checksum = ip4sum::checksum(&pseudo_header).to_be_bytes();
+        l4[checksum_at..checksum_at + 2].copy_from_slice(&checksum);
+
+        let mut header = if is_v4 {
+            vec![
+                0x45,
+                0,
+                0,
+                20 + l4_len,
+                0,
+                1,
+                0,
+                0,
+                64,
+                ft.l4_protocol,
+                0,
+                0,
+            ]
+        } else {
+            vec![0x60, 0, 0, 0, 0, l4_len, ft.l4_protocol, 64]
+        };
+        header.extend_from_slice(&addresses);
+        if is_v4 {
+            let checksum = ip4sum::checksum(&header).to_be_bytes();
+            header[10..12].copy_from_slice(&checksum);
+        }
+        [header, l4].concat()
+    }
+
+    /// A fresh assembly for the role tests, with the local actor's link.
+    fn role_test_assembly() -> Arc<Assembly> {
+        use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        asm.peer_table
+            .insert_internal_peer_pair(|_, _| std::future::pending::<()>());
+        asm
+    }
+
+    /// Bind `flow` as a stream the local actor of `asm` sends on, under a
+    /// visa for requests if `is_request`, which expires at `expires`. Returns
+    /// the stream's ID.
+    fn bind_sending_stream(
+        asm: &Assembly,
+        txn_mgr: &Arc<crate::mgmt::txn_mgr::TxnMgr>,
+        flow: crate::defs::FiveTuple,
+        is_request: bool,
+        expires: SystemTime,
+    ) -> StreamId {
+        let pep = crate::forwarding_tables::PftPep::new(ForwardingEntry(9, 9), 7000, expires);
+        let actor = asm.peer_table.get(LOCAL_ACTOR_LINK_ID).unwrap();
+        let stream = actor.pft.insert(pep).ok().unwrap();
+        crate::adapter_tables::test::insert_active(&asm.elt, txn_mgr, flow, is_request, stream);
+        stream
+    }
+
+    /// An hour from now: the expiry of a live visa in the role tests.
+    fn in_an_hour() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(3600)
+    }
+
+    /// Bind a stream with the classifier `tc` on `asm`, and send it `body`
+    /// through `actor_input`, sealed as the A2A peer seals it. `Ok` if the
+    /// packet is delivered unchanged, else `Err` with every counter the drop
+    /// ticked.
+    fn receive(
+        asm: &Arc<Assembly>,
+        tc: crate::tc::Ip5TupleTc,
+        body: &[u8],
+    ) -> Result<(), Vec<FastpathCounterType>> {
+        use crate::adapter_tables::DltPep;
+        let peer = x25519_dalek::PublicKey::from(&x25519_dalek::ReusableSecret::random());
+        let compression_mode = tc.compression_mode();
+        let flow = *tc.five_tuple();
+        let pep = DltPep::new(tc, Some(asm.a2a_dh_keypair.diffie_hellman(&peer)));
+        let micv_key = pep.a2a_micv_key.unwrap();
+        let tether_id = asm.dlt.insert(pep).unwrap();
+        let mut worker = test_worker(asm.clone());
+
+        worker.actor_input(tether_id, seal(body, &flow, compression_mode, &micv_key));
+
+        let ticked: Vec<_> = worker
+            .batch_counters
+            .iter()
+            .filter(|(_, counter)| counter.get_count() != 0)
+            .map(|(counter_type, _)| counter_type)
+            .collect();
+        if worker.actor_input_q.is_empty() {
+            return Err(ticked);
+        }
+        assert!(ticked.is_empty(), "delivered, but counted as {ticked:?}");
+        assert_eq!(worker.actor_input_q[0].body(), body);
+        Ok(())
+    }
+
+    /// The classifiers a visa for replies to `packet_flow`'s client can have:
+    /// any client port, and exact ports (a visa may name both).
+    fn reply_classifiers(packet_flow: &crate::defs::FiveTuple) -> [crate::tc::Ip5TupleTc; 2] {
+        let any_client_port = crate::defs::FiveTuple {
+            dst_port: 0,
+            ..*packet_flow
+        };
+        [any_client_port, *packet_flow].map(|ft| crate::tc::Ip5TupleTc::new(ft, false))
+    }
+
+    /// On a stream for replies, a TCP packet that opens a connection is
+    /// dropped and counted; every other TCP packet is delivered. No sending
+    /// stream is needed: TCP keeps no state here.
+    #[tokio::test(flavor = "local")]
+    async fn test_reply_stream_drops_only_tcp_openings() {
+        use tcp_flags::*;
+        let asm = role_test_assembly();
+        for l3_type in [L3Type::Ipv4, L3Type::Ipv6] {
+            let flow = service_to_client(l3_type, net_defs::ip_number::TCP);
+            for tc in reply_classifiers(&flow) {
+                for (name, flags, delivered) in [
+                    ("SYN", SYN, false),
+                    ("SYN+FIN", SYN | FIN, false),
+                    ("SYN+ACK", SYN | ACK, true),
+                    ("ACK", ACK, true),
+                    ("data", PSH | ACK, true),
+                    ("FIN", FIN | ACK, true),
+                    ("RST", RST, true),
+                ] {
+                    let expected = if delivered {
+                        Ok(())
+                    } else {
+                        Err(vec![FastpathCounterType::ReplyStreamTcpOpening])
+                    };
+                    assert_eq!(
+                        receive(&asm, tc.clone(), &packet_of_flow(&flow, flags)),
+                        expected,
+                        "{name} on {tc}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// On a stream for requests, a SYN is delivered, and so is a UDP packet
+    /// with no sending stream to match it.
+    #[tokio::test(flavor = "local")]
+    async fn test_request_stream_delivers_openings_and_unrequested_udp() {
+        let asm = role_test_assembly();
+        for l3_type in [L3Type::Ipv4, L3Type::Ipv6] {
+            for protocol in [net_defs::ip_number::TCP, net_defs::ip_number::UDP] {
+                let flow = service_to_client(l3_type, protocol).reverse();
+                let tc = crate::tc::Ip5TupleTc::new(
+                    crate::defs::FiveTuple {
+                        src_port: 0,
+                        ..flow
+                    },
+                    true,
+                );
+                let packet = packet_of_flow(&flow, tcp_flags::SYN);
+                assert_eq!(receive(&asm, tc, &packet), Ok(()), "{flow}");
+            }
+        }
+    }
+
+    /// On a stream for replies, a UDP packet is delivered only while this
+    /// host has a stream bound under a visa for requests for exactly the
+    /// reverse flow. Anything less is dropped and counted.
+    #[tokio::test(flavor = "local")]
+    async fn test_reply_stream_delivers_only_requested_udp() {
+        use crate::mgmt::core::new_heap_packet;
+        let txn_mgr = Arc::new(crate::mgmt::txn_mgr::TxnMgr::new());
+        let dropped = || Err(vec![FastpathCounterType::ReplyStreamUdpUnrequested]);
+
+        for l3_type in [L3Type::Ipv4, L3Type::Ipv6] {
+            let flow = service_to_client(l3_type, net_defs::ip_number::UDP);
+            let request = flow.reverse();
+            let packet = packet_of_flow(&flow, 0);
+            for tc in reply_classifiers(&flow) {
+                let asm = role_test_assembly();
+                let receive = || receive(&asm, tc.clone(), &packet);
+                assert_eq!(receive(), dropped(), "no entry: {tc}");
+
+                // A request from another client port, to another service
+                // port, over TCP, and the reply's own flow, not reversed.
+                for other in [
+                    crate::defs::FiveTuple {
+                        src_port: CLIENT_PORT + 1,
+                        ..request
+                    },
+                    crate::defs::FiveTuple {
+                        dst_port: SERVICE_PORT + 1,
+                        ..request
+                    },
+                    crate::defs::FiveTuple {
+                        l4_protocol: net_defs::ip_number::TCP,
+                        ..request
+                    },
+                    flow,
+                ] {
+                    bind_sending_stream(&asm, &txn_mgr, other, true, in_an_hour());
+                    assert_eq!(receive(), dropped(), "only {other} is bound: {tc}");
+                }
+
+                let txn = txn_mgr.try_open().unwrap();
+                asm.elt
+                    .insert_pending(request, new_heap_packet(), &txn)
+                    .unwrap();
+                assert_eq!(receive(), dropped(), "pending: {tc}");
+                asm.elt.remove(&request).unwrap();
+
+                let stream = bind_sending_stream(&asm, &txn_mgr, request, false, in_an_hour());
+                assert_eq!(receive(), dropped(), "bound for replies: {tc}");
+                assert_eq!(asm.elt.remove_by_tether_id(stream), Some(request));
+
+                let stream = bind_sending_stream(&asm, &txn_mgr, request, true, in_an_hour());
+                assert_eq!(receive(), Ok(()), "bound for requests: {tc}");
+
+                assert_eq!(asm.elt.remove_by_tether_id(stream), Some(request));
+                assert_eq!(receive(), dropped(), "withdrawn: {tc}");
+            }
+        }
+    }
+
+    /// A UDP reply is refused from the moment the visa of this host's request
+    /// stream expires, not only once the sweep has withdrawn the stream. If a
+    /// newer visa takes the stream over (J11), its expiry counts.
+    #[tokio::test(flavor = "local")]
+    async fn test_reply_is_refused_once_the_request_visa_expired() {
+        let txn_mgr = Arc::new(crate::mgmt::txn_mgr::TxnMgr::new());
+        let asm = role_test_assembly();
+        let flow = service_to_client(L3Type::Ipv6, net_defs::ip_number::UDP);
+        let packet = packet_of_flow(&flow, 0);
+        let receive = || receive(&asm, crate::tc::Ip5TupleTc::new(flow, false), &packet);
+
+        let expired = SystemTime::now() - Duration::from_secs(1);
+        let stream = bind_sending_stream(&asm, &txn_mgr, flow.reverse(), true, expired);
+        let refused = Err(vec![FastpathCounterType::ReplyStreamUdpUnrequested]);
+        assert_eq!(receive(), refused);
+
+        let actor = asm.peer_table.get(LOCAL_ACTOR_LINK_ID).unwrap();
+        let pep = actor.pft.get(stream).unwrap();
+        pep.rebind(ForwardingEntry(9, 9), 7001, in_an_hour());
+        assert_eq!(receive(), Ok(()));
+    }
+
+    /// A visa that does not say which end is the client gets the checks of a
+    /// stream for replies.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_visa_with_no_role_gets_the_reply_checks() {
+        use zpr::vsapi_types::{DockPepType, EndpointT, TcpUdpPep};
+        let asm = role_test_assembly();
+        for (protocol, counter) in [
+            (
+                net_defs::ip_number::TCP,
+                FastpathCounterType::ReplyStreamTcpOpening,
+            ),
+            (
+                net_defs::ip_number::UDP,
+                FastpathCounterType::ReplyStreamUdpUnrequested,
+            ),
+        ] {
+            let flow = service_to_client(L3Type::Ipv6, protocol);
+            let mut visa = crate::visa_table::tests::make_tcp_visa(
+                1,
+                &flow.src_address.into(),
+                flow.src_port,
+                &flow.dst_address.into(),
+                flow.dst_port,
+                100,
+                4_000_000_000_000,
+            );
+            let ports = TcpUdpPep::new(flow.src_port, flow.dst_port, EndpointT::Any);
+            visa.dock_pep.as_mut().unwrap().pep = if protocol == net_defs::ip_number::TCP {
+                DockPepType::TCP(ports)
+            } else {
+                DockPepType::UDP(ports)
+            };
+            let tc = crate::visa_table::Visa::new(visa)
+                .unwrap()
+                .get_tc()
+                .unwrap();
+
+            let packet = packet_of_flow(&flow, tcp_flags::SYN);
+            assert_eq!(receive(&asm, tc, &packet), Err(vec![counter]), "{flow}");
+        }
+    }
+
+    /// ICMP and ICMPv6 streams have no role and get no reply checks: a
+    /// packet the classifier admits is delivered with no sending stream.
+    #[tokio::test(flavor = "local")]
+    async fn test_icmp_gets_no_reply_checks() {
+        let asm = role_test_assembly();
+        for desc in ["ICMP Echo (ping) request", "ICMPv6 Neighbor Soliciation"] {
+            let (_, body) = compress::tests::TEST_CASES
+                .iter()
+                .find(|(d, _)| *d == desc)
+                .unwrap();
+            let mut flow = crate::defs::FiveTuple::default();
+            classifier::classify(&mut flow, body).unwrap();
+            let tc = crate::tc::Ip5TupleTc::new(flow, false);
+            assert_eq!(receive(&asm, tc, body), Ok(()), "{desc}");
+        }
+    }
+
+    /// A UDP packet delivered on a request stream is recorded
+    /// ([crate::request_record]) under its exact reply, with the client's
+    /// real port even where the stream's classifier has a wildcard. Nothing
+    /// else is: not a TCP packet, not a dropped one, and not one delivered on
+    /// a reply stream.
+    #[tokio::test(flavor = "local")]
+    async fn test_actor_input_records_only_delivered_udp_requests() {
+        use crate::defs::FiveTuple;
+        use crate::tc::Ip5TupleTc;
+        let txn_mgr = Arc::new(crate::mgmt::txn_mgr::TxnMgr::new());
+
+        for l3_type in [L3Type::Ipv4, L3Type::Ipv6] {
+            let request = service_to_client(l3_type, net_defs::ip_number::UDP).reverse();
+            let any_client_port = FiveTuple {
+                src_port: 0,
+                ..request
+            };
+            let other_client_port = FiveTuple {
+                src_port: CLIENT_PORT + 1,
+                ..request
+            };
+            let packet = packet_of_flow(&request, 0);
+            let asm = role_test_assembly();
+            let recorded = |flow: &FiveTuple| asm.received_udp_requests.take(&flow.reverse());
+
+            for admitted in [any_client_port, request] {
+                let tc = Ip5TupleTc::new(admitted, true);
+                assert_eq!(receive(&asm, tc, &packet), Ok(()));
+                assert!(recorded(&request), "on {admitted}");
+            }
+
+            let wrong_port = Ip5TupleTc::new(other_client_port, true);
+            let dropped = Err(vec![FastpathCounterType::MicvFailure]);
+            assert_eq!(receive(&asm, wrong_port, &packet), dropped);
+            assert!(!recorded(&request) && !recorded(&other_client_port));
+
+            let tcp = service_to_client(l3_type, net_defs::ip_number::TCP).reverse();
+            let tcp_packet = packet_of_flow(&tcp, tcp_flags::SYN);
+            let tc = Ip5TupleTc::new(tcp, true);
+            assert_eq!(receive(&asm, tc, &tcp_packet), Ok(()));
+            assert!(!recorded(&tcp));
+
+            // The same packet on a reply stream: refused, then delivered
+            // once this host has a request stream for the reverse flow.
+            let on_reply_stream = || receive(&asm, Ip5TupleTc::new(request, false), &packet);
+            let refused = Err(vec![FastpathCounterType::ReplyStreamUdpUnrequested]);
+            assert_eq!(on_reply_stream(), refused);
+            assert!(!recorded(&request));
+            bind_sending_stream(&asm, &txn_mgr, request.reverse(), true, in_an_hour());
+            assert_eq!(on_reply_stream(), Ok(()));
+            assert!(!recorded(&request));
+        }
+    }
+
+    /// The stream IDs the actor-output tests bind: the one their entry
+    /// starts with, and one bound for the same flow later.
+    const OLD_STREAM: StreamId = 1;
+    const NEW_STREAM: StreamId = 2;
+
+    /// A Zode whose local actor can send on [OLD_STREAM] and [NEW_STREAM],
+    /// both bound to a Zode link.
+    struct ActorOutput {
+        worker: FastpathWorker,
+        /// The bind requests the worker makes.
+        bind_requests: crate::two_way_queue::Receiver<
+            crate::queues::AdapterManagerMessage,
+            crate::packet::PacketBuffer,
+        >,
+        txn_mgr: Arc<crate::mgmt::txn_mgr::TxnMgr>,
+    }
+
+    /// What became of a packet of the local actor's.
+    #[derive(Debug, PartialEq)]
+    enum Output {
+        /// Sent on the stream its flow is bound to.
+        Sent,
+        /// A bind was asked for with it.
+        BindRequested,
+        /// Dropped, and counted with this counter.
+        Dropped(FastpathCounterType),
+    }
+
+    impl ActorOutput {
+        fn new() -> Self {
+            use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+            use crate::forwarding_tables::PftPep;
+            use crate::link_state::LinkState;
+            use crate::peer_table::test::insert_zode_peer_with_verified_cn;
+            let (bind_tx, bind_requests) = crate::two_way_queue::two_way_queue(8);
+            let asm = Arc::new(create_assembly(TestAssemblyBuilder {
+                adapter_manager_factory: Some(crate::queues::AdapterManagerFactory::new(bind_tx)),
+                ..TestAssemblyBuilder::new()
+            }));
+            // The local actor's link must be the first in the table.
+            let (actor, _dock) = asm
+                .peer_table
+                .insert_internal_peer_pair(|_, _| std::future::pending::<()>());
+            let zode_link = insert_zode_peer_with_verified_cn(&asm, "peer.zpr", LinkState::Active);
+            let expires = SystemTime::now() + Duration::from_secs(3600);
+            for stream in [OLD_STREAM, NEW_STREAM] {
+                let pep = PftPep::new(ForwardingEntry(zode_link, 100 + stream), 7000, expires);
+                let actor = asm.peer_table.get(actor.get()).unwrap();
+                assert_eq!(actor.pft.insert(pep).ok(), Some(stream));
+            }
+            Self {
+                worker: test_worker(asm),
+                bind_requests,
+                txn_mgr: Arc::new(crate::mgmt::txn_mgr::TxnMgr::new()),
+            }
+        }
+
+        /// The sending table.
+        fn elt(&self) -> &crate::adapter_tables::EndpointLookupTable {
+            &self.worker.asm.elt
+        }
+
+        /// Bind `flow` to `stream`, under a visa for requests if
+        /// `is_request`.
+        fn bind(&self, flow: &crate::defs::FiveTuple, is_request: bool, stream: StreamId) {
+            crate::adapter_tables::test::insert_active(
+                self.elt(),
+                &self.txn_mgr,
+                *flow,
+                is_request,
+                stream,
+            );
+        }
+
+        /// Mark `flow` as waiting for a bind, as the adapter manager does.
+        fn bind_pending(&self, flow: &crate::defs::FiveTuple) -> crate::mgmt::txn_mgr::TxnHandle {
+            let txn = self.txn_mgr.try_open().unwrap();
+            self.elt()
+                .insert_pending(*flow, crate::mgmt::core::new_heap_packet(), &txn)
+                .unwrap();
+            txn
+        }
+
+        /// The stream `flow` is bound to, if any.
+        fn stream_of(&self, flow: &crate::defs::FiveTuple) -> Option<StreamId> {
+            self.elt()
+                .inspect(flow, |entry| match entry {
+                    EltEntry::Active(pep) => Some(pep.tether_id),
+                    EltEntry::Pending(..) => None,
+                })
+                .flatten()
+        }
+
+        /// Send a packet of `flow` from the local actor. `tcp_flags` is used
+        /// only if the flow is TCP. The packet must have exactly one outcome.
+        fn send(&mut self, flow: &crate::defs::FiveTuple, tcp_flags: u8) -> Output {
+            self.worker.batch_counters = Default::default();
+            let mut pkt = Packet::new(Box::new([0u8; PACKET_BUFFER_SIZE]), 64);
+            pkt.put(&packet_of_flow(flow, tcp_flags)[..]);
+
+            self.worker.actor_output(pkt);
+
+            let mut outcomes = Vec::new();
+            while self.bind_requests.try_recv().is_some() {
+                outcomes.push(Output::BindRequested);
+            }
+            for _ in self.worker.substrate_egress_q.drain(..) {
+                outcomes.push(Output::Sent);
+            }
+            for (counter_type, counter) in self.worker.batch_counters.iter() {
+                // Counts a requested bind, which is no drop.
+                if counter.get_count() != 0 && counter_type != FastpathCounterType::ActorSlowpath {
+                    outcomes.push(Output::Dropped(counter_type));
+                }
+            }
+            assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+            outcomes.pop().unwrap()
+        }
+    }
+
+    /// The TCP packets that do not open a connection.
+    const NOT_OPENING: [u8; 5] = {
+        use tcp_flags::*;
+        [SYN | ACK, ACK, PSH | ACK, FIN | ACK, RST]
+    };
+
+    /// A TCP packet that opens a connection is not sent on a reply stream
+    /// already bound for its five-tuple: it ends the entry and asks for a
+    /// bind. Every other TCP packet uses the entry and leaves it.
+    #[tokio::test(flavor = "local")]
+    async fn test_only_a_tcp_opening_ends_a_reply_entry() {
+        for l3_type in [L3Type::Ipv4, L3Type::Ipv6] {
+            let flow = service_to_client(l3_type, net_defs::ip_number::TCP);
+            let mut zode = ActorOutput::new();
+            zode.bind(&flow, false, OLD_STREAM);
+            for flags in NOT_OPENING {
+                assert_eq!(zode.send(&flow, flags), Output::Sent, "flags {flags:#x}");
+                assert_eq!(zode.stream_of(&flow), Some(OLD_STREAM));
+            }
+
+            let syn = zode.send(&flow, tcp_flags::SYN);
+
+            assert_eq!(syn, Output::BindRequested, "{flow}");
+            assert!(zode.elt().get(&flow).is_none());
+        }
+    }
+
+    /// An opening uses an entry bound for requests, and leaves it.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_tcp_opening_uses_a_request_entry() {
+        let flow = service_to_client(L3Type::Ipv6, net_defs::ip_number::TCP);
+        let mut zode = ActorOutput::new();
+        zode.bind(&flow, true, OLD_STREAM);
+
+        for _ in 0..2 {
+            assert_eq!(zode.send(&flow, tcp_flags::SYN), Output::Sent);
+            assert_eq!(zode.stream_of(&flow), Some(OLD_STREAM));
+        }
+    }
+
+    /// While a bind is pending, an opening is dropped and counted, and asks
+    /// for no second bind.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_tcp_opening_leaves_a_pending_entry() {
+        let flow = service_to_client(L3Type::Ipv6, net_defs::ip_number::TCP);
+        let mut zode = ActorOutput::new();
+        let txn = zode.bind_pending(&flow);
+
+        assert_eq!(
+            zode.send(&flow, tcp_flags::SYN),
+            Output::Dropped(FastpathCounterType::DroppedAwaitingBind)
+        );
+        assert_eq!(zode.elt().lookup_pending(&txn).unwrap(), flow);
+        assert!(zode.elt().get(&flow).is_some());
+    }
+
+    /// UDP has no opening packet: it uses a reply entry and leaves it.
+    #[tokio::test(flavor = "local")]
+    async fn test_udp_uses_a_reply_entry() {
+        let flow = service_to_client(L3Type::Ipv6, net_defs::ip_number::UDP);
+        let mut zode = ActorOutput::new();
+        zode.bind(&flow, false, OLD_STREAM);
+
+        assert_eq!(zode.send(&flow, 0), Output::Sent);
+        assert_eq!(zode.stream_of(&flow), Some(OLD_STREAM));
+    }
+
+    /// The withdrawal of the reply stream an opening left behind finds no
+    /// entry: neither before the opening's own bind is done, nor after, when
+    /// the same five-tuple is bound to another stream.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_late_withdrawal_spares_the_entry_an_opening_bound() {
+        let flow = service_to_client(L3Type::Ipv6, net_defs::ip_number::TCP);
+        let mut zode = ActorOutput::new();
+        zode.bind(&flow, false, OLD_STREAM);
+        assert_eq!(zode.send(&flow, tcp_flags::SYN), Output::BindRequested);
+        assert_eq!(zode.elt().remove_by_tether_id(OLD_STREAM), None);
+
+        zode.bind(&flow, true, NEW_STREAM);
+
+        assert_eq!(zode.elt().remove_by_tether_id(OLD_STREAM), None);
+        assert_eq!(zode.stream_of(&flow), Some(NEW_STREAM));
+        assert_eq!(zode.send(&flow, tcp_flags::SYN), Output::Sent);
+    }
+
+    /// A refused opening does not end the replies on its five-tuple: the next
+    /// packet that is not an opening asks for a bind again, and so does a
+    /// retry of the opening.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_refused_opening_lets_the_flow_bind_again() {
+        let flow = service_to_client(L3Type::Ipv6, net_defs::ip_number::TCP);
+        let mut zode = ActorOutput::new();
+        for next in NOT_OPENING.into_iter().chain([tcp_flags::SYN]) {
+            zode.bind(&flow, false, OLD_STREAM);
+            assert_eq!(zode.send(&flow, tcp_flags::SYN), Output::BindRequested);
+            let txn = zode.bind_pending(&flow);
+            crate::mgmt::adapter::deny_tether(&zode.worker.asm, &txn, "policy error").unwrap();
+
+            let sent = zode.send(&flow, next);
+
+            assert_eq!(sent, Output::BindRequested, "flags {next:#x}");
         }
     }
 

@@ -10,11 +10,30 @@ use zpr_utils::net_defs::*;
 
 #[derive(Debug, PartialEq)]
 pub enum ClassifierResult {
-    OK,
+    /// The whole packet was classified, down to its ports (or ICMP type and
+    /// code).
+    OK {
+        /// See [ClassifierResult::is_opening].
+        opening: bool,
+    },
     NonIP,
     UnclassifiedL4,
     FirstFragment,
     SubsequentFragment,
+}
+
+impl ClassifierResult {
+    /// Whether the packet opens a TCP connection: protocol TCP, SYN set, ACK
+    /// not set. This is the only definition of an opening packet. It comes
+    /// from the same TCP header as the ports in the five-tuple, so the two
+    /// cannot disagree.
+    ///
+    /// Always false for a fragment. A Zode does not accept fragments, neither
+    /// in a bind request nor for delivery, so no opening packet gets by as
+    /// one.
+    pub fn is_opening(&self) -> bool {
+        matches!(self, Self::OK { opening: true })
+    }
 }
 
 pub const IP_VERSION_MASK: u8 = 0xF0;
@@ -62,6 +81,19 @@ pub struct TCPHeader {
     pub window_size: [u8; 2],
     pub checksum: [u8; 2],
     pub urgent_pointer: [u8; 2],
+}
+
+impl TCPHeader {
+    /// The SYN bit of `flags`.
+    const SYN: u8 = 0x02;
+    /// The ACK bit of `flags`.
+    const ACK: u8 = 0x10;
+
+    /// Whether the segment opens a connection: SYN set, ACK not set,
+    /// whatever the other flags are.
+    fn is_opening(&self) -> bool {
+        self.flags & (Self::SYN | Self::ACK) == Self::SYN
+    }
 }
 
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
@@ -380,7 +412,7 @@ fn classify_icmp(
     {
         return Err("Bad L4 checksum");
     }
-    Ok(ClassifierResult::OK)
+    Ok(ClassifierResult::OK { opening: false })
 }
 
 fn classify_icmpv6(
@@ -400,7 +432,7 @@ fn classify_icmpv6(
     {
         return Err("Bad L4 checksum");
     }
-    Ok(ClassifierResult::OK)
+    Ok(ClassifierResult::OK { opening: false })
 }
 
 fn classify_tcp(
@@ -431,7 +463,9 @@ fn classify_tcp(
         return Err("Packet length error");
     }
 
-    Ok(ClassifierResult::OK)
+    Ok(ClassifierResult::OK {
+        opening: tcp_header.is_opening(),
+    })
 }
 
 fn classify_udp(
@@ -464,7 +498,7 @@ fn classify_udp(
         return Err("Packet length error");
     }
 
-    Ok(ClassifierResult::OK)
+    Ok(ClassifierResult::OK { opening: false })
 }
 
 fn classify_unclassified(ft: &mut FiveTuple) -> Result<ClassifierResult, &'static str> {
@@ -552,6 +586,115 @@ mod tests {
         }
     }
 
+    /// An IP packet (IPv4 if `extensions` is `None`) that carries `l4`, a
+    /// segment or datagram of `protocol`. `extensions` are IPv6 extension
+    /// headers, each as its protocol and its bytes; the first byte of each,
+    /// the next-header field, is filled in here.
+    fn ip_packet(
+        extensions: Option<&[(IpProtocol, &[u8])]>,
+        protocol: IpProtocol,
+        l4: &[u8],
+    ) -> Vec<u8> {
+        let Some(extensions) = extensions else {
+            #[rustfmt::skip]
+            let mut pkt = vec![0x45, 0, 0, 20 + l4.len() as u8, 0, 1, 0, 0, 64, protocol, 0, 0];
+            pkt.extend_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+            pkt.extend_from_slice(l4);
+            return pkt;
+        };
+        let mut payload = Vec::new();
+        for (i, (_, bytes)) in extensions.iter().enumerate() {
+            let next_header = extensions.get(i + 1).map_or(protocol, |(next, _)| *next);
+            payload.push(next_header);
+            payload.extend_from_slice(&bytes[1..]);
+        }
+        payload.extend_from_slice(l4);
+        let first = extensions.first().map_or(protocol, |(first, _)| *first);
+        let mut pkt = vec![0x60, 0, 0, 0, 0, payload.len() as u8, first, 64];
+        pkt.extend_from_slice(&[0xfd; 16]);
+        pkt.extend_from_slice(&[0xfe; 16]);
+        pkt.extend_from_slice(&payload);
+        pkt
+    }
+
+    /// A bare TCP header 40000 -> 80 with the given flags.
+    fn tcp_segment(flags: u8) -> Vec<u8> {
+        let mut segment = vec![0x9c, 0x40, 0, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0x50, flags];
+        segment.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]);
+        segment
+    }
+
+    /// Classify `pkt`, whose checksums are not filled in.
+    fn classify_unchecked(pkt: &[u8]) -> (FiveTuple, ClassifierResult) {
+        let mut ft = FiveTuple::default();
+        let options = ClassifierOptions::default().ignore_bad_checksums(true);
+        let result = classify_with_options(&mut ft, pkt, &options).unwrap();
+        (ft, result)
+    }
+
+    /// A TCP packet is an opening if SYN is set and ACK is not, over IPv4,
+    /// over IPv6, and behind IPv6 extension headers. The ports come from the
+    /// same walk.
+    #[test]
+    fn test_opening_is_syn_without_ack() {
+        const FIN: u8 = 0x01;
+        const SYN: u8 = 0x02;
+        const RST: u8 = 0x04;
+        const ACK: u8 = 0x10;
+        let hop_by_hop: &[u8] = &[0, 0, 1, 4, 0, 0, 0, 0];
+        // 16 bytes: length field 1, one PadN option of 14 bytes.
+        let dest_options: &[u8] = &[0, 1, 1, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let extensions = [
+            (ip_number::HOPOPT, hop_by_hop),
+            (ip_number::IPV6_OPTS, dest_options),
+        ];
+
+        for (name, flags, opening) in [
+            ("SYN", SYN, true),
+            ("SYN+FIN", SYN | FIN, true),
+            ("SYN+ACK", SYN | ACK, false),
+            ("ACK", ACK, false),
+            ("RST", RST, false),
+            ("no flags", 0, false),
+        ] {
+            for headers in [None, Some(&[][..]), Some(&extensions[..])] {
+                let pkt = ip_packet(headers, ip_number::TCP, &tcp_segment(flags));
+
+                let (ft, result) = classify_unchecked(&pkt);
+
+                assert_eq!(result, ClassifierResult::OK { opening }, "{name}");
+                assert_eq!(result.is_opening(), opening, "{name}");
+                assert_eq!((ft.src_port, ft.dst_port), (40000, 80), "{name}");
+            }
+        }
+    }
+
+    /// Only TCP has openings: a UDP datagram whose payload has the SYN bit
+    /// where a TCP header has its flags is not one, nor is a protocol the
+    /// classifier does not know, nor a fragment.
+    #[test]
+    fn test_other_packets_are_not_openings() {
+        let mut udp = tcp_segment(0x02);
+        udp[4..6].copy_from_slice(&20u16.to_be_bytes()); // the UDP length
+        let (ft, result) = classify_unchecked(&ip_packet(Some(&[]), ip_number::UDP, &udp));
+        assert_eq!(result, ClassifierResult::OK { opening: false });
+        assert_eq!((ft.src_port, ft.dst_port), (40000, 80));
+
+        let unknown = ip_packet(Some(&[]), 253, &tcp_segment(0x02));
+        assert!(!classify_unchecked(&unknown).1.is_opening());
+
+        // Offset 0, "more fragments" set.
+        let first_fragment: &[u8] = &[0, 0, 0, 1, 0, 0, 0, 1];
+        let fragment = ip_packet(
+            Some(&[(ip_number::IPV6_FRAG, first_fragment)]),
+            ip_number::TCP,
+            &tcp_segment(0x02),
+        );
+        let (_, result) = classify_unchecked(&fragment);
+        assert_eq!(result, ClassifierResult::FirstFragment);
+        assert!(!result.is_opening());
+    }
+
     // Begin IPv4 tests
 
     #[test]
@@ -573,7 +716,7 @@ mod tests {
         let (metadata, body) = packet.metadata_mut_and_body_mut();
 
         assert_eq!(
-            ClassifierResult::OK,
+            ClassifierResult::OK { opening: true },
             classify(metadata.five_tuple_mut(), body).unwrap()
         );
 
@@ -775,7 +918,7 @@ mod tests {
         let (metadata, body) = packet.metadata_mut_and_body_mut();
 
         assert_eq!(
-            ClassifierResult::OK,
+            ClassifierResult::OK { opening: true },
             classify(metadata.five_tuple_mut(), body).unwrap()
         );
 
@@ -1438,7 +1581,7 @@ mod tests {
         let (metadata, body) = packet.metadata_mut_and_body_mut();
 
         assert_eq!(
-            ClassifierResult::OK,
+            ClassifierResult::OK { opening: false },
             classify(metadata.five_tuple_mut(), body).unwrap()
         );
 
@@ -1475,7 +1618,7 @@ mod tests {
         let (metadata, body) = packet.metadata_mut_and_body_mut();
 
         assert_eq!(
-            ClassifierResult::OK,
+            ClassifierResult::OK { opening: false },
             classify(metadata.five_tuple_mut(), body).unwrap()
         );
 
@@ -1521,7 +1664,7 @@ mod tests {
         let (metadata, body) = packet.metadata_mut_and_body_mut();
 
         assert_eq!(
-            ClassifierResult::OK,
+            ClassifierResult::OK { opening: false },
             classify(metadata.five_tuple_mut(), body).unwrap()
         );
 
@@ -1565,7 +1708,7 @@ mod tests {
         let options = ClassifierOptions::default().ignore_bad_checksums(true);
 
         assert_eq!(
-            ClassifierResult::OK,
+            ClassifierResult::OK { opening: false },
             classify_with_options(metadata.five_tuple_mut(), body, &options).unwrap()
         );
 
@@ -1612,7 +1755,7 @@ mod tests {
         let options = ClassifierOptions::default().ignore_bad_checksums(true);
 
         assert_eq!(
-            ClassifierResult::OK,
+            ClassifierResult::OK { opening: false },
             classify_with_options(metadata.five_tuple_mut(), body, &options).unwrap()
         );
 
@@ -1651,7 +1794,7 @@ mod tests {
         let options = ClassifierOptions::default().ignore_bad_checksums(true);
 
         assert_eq!(
-            ClassifierResult::OK,
+            ClassifierResult::OK { opening: false },
             classify_with_options(metadata.five_tuple_mut(), body, &options).unwrap()
         );
 

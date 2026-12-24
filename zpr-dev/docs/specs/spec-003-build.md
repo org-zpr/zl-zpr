@@ -306,7 +306,7 @@ risk.
   `unused_or_outdated/` are invisible, matching the Makefile's own
   `$(wildcard *-test.sh)`. Every listed script is required: one the
   worktree lacks is still planned, so its run fails the tier rather than
-  the tier quietly shrinking. The list is seventeen scripts:
+  the tier quietly shrinking. The list is eighteen scripts:
   `oidc-file-interplay-test.sh`, `fake-idp-smoke-test.sh`,
   `a2a-pubkey-test.sh` and `attr-query-test.sh` (#234 rewrote the first
   three onto Zodes under the same names); `zode-link-test.sh`
@@ -316,7 +316,8 @@ risk.
   (zl-zipline#271); #234's ports of the deleted adapter-docked scripts,
   `zode-ping-test.sh`, `zode-oidc-test.sh` and `zode-policy-reauth-test.sh`;
   `zode-relay-restart-test.sh` (zl-zipline#276); `zode-nat-test.sh`
-  (zl-zipline#332); and `zode-samenat-test.sh` (zl-zipline#343).
+  (zl-zipline#332); `zode-samenat-test.sh` (zl-zipline#343); and
+  `zode-visa-role-test.sh` (zl-zipline#384).
 - The netns tier selects its route **host → container → skip**
   (zipline#92/#93/#192). The host route wins whenever its own prerequisites
   — unprivileged user namespaces (the probe is `unshare -nr true`; on Ubuntu

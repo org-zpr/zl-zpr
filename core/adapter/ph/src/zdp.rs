@@ -302,6 +302,9 @@ pub mod traffic_classifier_flags {
     pub const DESTINATION_PORT_PRESENT: u8 = 0x01;
     pub const SOURCE_PORT_PRESENT: u8 = 0x02;
     pub const IPV4: u8 = 0x04;
+    /// The stream is for requests, from a client to a server. Unset means
+    /// that the stream is for replies.
+    pub const REQUEST: u8 = 0x08;
 }
 
 /// Config-specified size of A2A MAC.  Algorithm-specified MAC may be smaller (but not larger).

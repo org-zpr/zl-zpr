@@ -84,7 +84,10 @@ simultaneously certifies that both endpoints were authenticated, that policy
 permits this communication, and under what conditions — and names the key used
 for the packet's integrity check.
 
-Visas are **unidirectional**: the reply needs its own.
+Visas are **unidirectional**: the reply needs its own. A visa for replies lets a
+service answer its client, not open a flow to it, and the receiving Zode checks
+that ([SECURITY_MODEL.md](SECURITY_MODEL.md), "The receiving Zode enforces a
+visa's role").
 
 Two consequences make the design work:
 

@@ -527,7 +527,8 @@ fn fabricate_aaa_actor(anon_addr: &IpAddr, expiration: SystemTime) -> Actor {
 /// If the hit has a route, we use that, otherwise we use the default route passed in. If there
 /// is no default route and no route in the hit the create fails.
 ///
-/// `hits` - Positive hits from the evaluator. We choose the first one.
+/// `hits` - Positive hits from the evaluator. We choose the first one: the evaluator lists
+/// requests before replies, so the visa is for replies only if no rule allows a request.
 /// `default_route` - A default route for the visa, only used if there is no route on the first hit.
 /// Creates and returns the visa for the requesting node, then spawns a background task to
 /// push actualized copies to any other nodes on the multihop path.

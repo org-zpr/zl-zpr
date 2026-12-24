@@ -68,6 +68,14 @@ impl EvalContext {
     ///
     /// Caller must ensure that the two actors passed here are the ones
     /// involved in the communication described by `request`.
+    ///
+    /// The hits of an allow are those as requests, then those as replies, in policy
+    /// order within each: the first is the one to build a visa on. An allow as a
+    /// reply ([Direction::Reverse]) is permission for the server to answer the client,
+    /// not to open a flow to it. A packet that the requesting node reports as opening
+    /// a TCP connection is never allowed as one. For UDP the evaluator can't tell, so
+    /// it allows the packet as a reply. In both cases the receiving Zode has the last
+    /// word, and no proof covers that.
     pub fn eval_request(
         &self,
         src_actor: &Actor,
@@ -90,6 +98,9 @@ impl EvalContext {
                     self.vouched(),
                     now,
                 ),
+            // A packet that opens a TCP connection is never allowed as a reply.
+            opening(*request) ==> (result matches Ok(PartialEvalResult::AllowWithoutRoute(hits)) ==>
+                forall|i: int| 0 <= i < hits@.len() ==> (#[trigger] hits@[i]).direction == Direction::Forward),
     {
         if !matches!(
             request.protocol(),
@@ -118,6 +129,20 @@ impl EvalContext {
         let allow_hits = self.match_policies(true, src_actor, dst_actor, request, now);
         // Different hits will have different constraints etc. We'll leave the picking of the
         // policy to apply to the caller.
+        proof {
+            // An opening has no match as a reply, so each hit is a match as a request.
+            if opening(*request) {
+                let found = matches_among(
+                    self.rules(), self.rules().len(), true, attrs(*src_actor), attrs(*dst_actor), *request,
+                    self.vouched(), instant(now),
+                );
+                lemma_matched_dir(found, Direction::Forward);
+                lemma_opening_is_no_reply(
+                    self.rules(), self.rules().len(), attrs(*src_actor), attrs(*dst_actor), *request, self.vouched(),
+                    instant(now),
+                );
+            }
+        }
         if !allow_hits.is_empty() {
             return Ok(PartialEvalResult::AllowWithoutRoute(allow_hits));
         }
@@ -126,7 +151,8 @@ impl EvalContext {
         )))
     }
 
-    /// Every allow (or deny) rule that matches the packet at time `now`, in policy order.
+    /// Every allow (or deny) rule that matches the packet at time `now`: the matches as
+    /// requests, then the matches as replies, in policy order within each.
     fn match_policies(
         &self,
         allows: bool,
@@ -140,16 +166,23 @@ impl EvalContext {
                 self.rules(), allows, attrs(*src_actor), attrs(*dst_actor), *request, self.vouched(), instant(now),
             )),
     {
-        let mut hits: Vec<Hit> = Vec::new();
+        let mut requests: Vec<Hit> = Vec::new();
+        let mut replies: Vec<Hit> = Vec::new();
+        // There are no matches before the first rule, in either direction.
+        proof { reveal(Seq::filter); }
         let com_policies = self.policy.com_policies();
         for i in 0..com_policies.len()
             invariant
                 com_policies@ == self.rules(),
-                // The hits so far report the matches among the rules looked at so far.
-                hits_report(hits@, self.rules(), matches_among(
+                // The hits so far report the matches among the rules looked at so far, by direction.
+                hits_report(requests@, self.rules(), matched_as(matches_among(
                     self.rules(), i as nat, allows, attrs(*src_actor), attrs(*dst_actor), *request, self.vouched(),
                     instant(now),
-                )),
+                ), Direction::Forward)),
+                hits_report(replies@, self.rules(), matched_as(matches_among(
+                    self.rules(), i as nat, allows, attrs(*src_actor), attrs(*dst_actor), *request, self.vouched(),
+                    instant(now),
+                ), Direction::Reverse)),
         {
             let com_policy = &com_policies[i];
             if allows != com_policy.allow {
@@ -168,7 +201,9 @@ impl EvalContext {
             // A packet between two providers of the service can fit both ways, and
             // nothing in it says which one it is. A deny is then tried both ways, so
             // it fires if either matches. An allow is tried only as forward.
-            let is_reverse = (!is_forward || !allows)
+            // A reply is an answer to the client, so an allow never matches a packet
+            // that opens a connection as one. A deny does.
+            let is_reverse = (!allows || (!is_forward && !request.opening()))
                 && policy_scope_matches(request, com_policy, Direction::Reverse)
                 && actor_provides_service(i, "REV", src_actor, service_id);
 
@@ -193,17 +228,31 @@ impl EvalContext {
                     }),
                     None => None,
                 };
-                hits.push(Hit {
+                proof {
+                    // The new match joins those of its own direction only.
+                    let earlier = matches_among(
+                        self.rules(), i as nat, allows, attrs(*src_actor), attrs(*dst_actor), *request, self.vouched(),
+                        instant(now),
+                    );
+                    lemma_matched_push(earlier, (i as int, direction), Direction::Forward);
+                    lemma_matched_push(earlier, (i as int, direction), Direction::Reverse);
+                }
+                let hit = Hit {
                     match_idx: i,
                     direction,
                     signal,
                     route_predicate: None,
                     route: None,
-                });
+                };
+                match direction {
+                    Direction::Forward => requests.push(hit),
+                    Direction::Reverse => replies.push(hit),
+                }
             }
         }
-        eval_log::rules_matched(hits.len());
-        hits
+        requests.append(&mut replies);
+        eval_log::rules_matched(requests.len());
+        requests
     }
 
     /// Check that all conditions on the passed `com_policy` are satisfied by
@@ -2396,35 +2445,39 @@ mod test {
         }
     }
 
-    /// Context for a policy on the service `web` (TCP port 80): never allow green
-    /// users, allow everyone else.
-    fn web_never_green_ctx() -> EvalContext {
+    /// A communication rule of [tcp_rules_ctx]: `(allow, service, port, color)`.
+    pub(super) type TcpRule = (bool, &'static str, u16, Option<&'static str>);
+
+    /// Context for a policy with these rules, in this order. Each one allows or
+    /// denies access to `service` on TCP `port` to clients whose `user.color` is
+    /// `color`, or to every client without one.
+    pub(super) fn tcp_rules_ctx(rules: &[TcpRule]) -> EvalContext {
         let mut msg = capnp::message::Builder::new_default();
         let mut com_policies = msg
             .init_root::<policy_capnp::policy::Builder>()
-            .init_com_policies(2);
-        for (i, allow) in [(0, false), (1, true)] {
-            let mut com_policy = com_policies.reborrow().get(i);
-            com_policy.set_service_id("web");
-            com_policy.set_allow(allow);
+            .init_com_policies(rules.len() as u32);
+        for (i, (allow, service, port, color)) in rules.iter().enumerate() {
+            let mut com_policy = com_policies.reborrow().get(i as u32);
+            com_policy.set_service_id(service);
+            com_policy.set_allow(*allow);
             let mut scope = com_policy.reborrow().init_scope(1).get(0);
             scope.set_protocol(ip_proto::TCP);
-            scope.init_port().set_port_num(80);
-            if !allow {
+            scope.init_port().set_port_num(*port);
+            if let Some(color) = color {
                 let mut cond = com_policy.init_client_conds(1).get(0);
                 cond.set_key("user.color");
                 cond.set_op(policy_capnp::AttrOp::Eq);
-                cond.init_value(1).set(0, "green");
+                cond.init_value(1).set(0, color);
             }
         }
         let bytes = Bytes::from(capnp::serialize::write_message_to_words(&msg));
         EvalContext::new(Arc::new(Policy::new_from_policy_bytes(bytes).unwrap()))
     }
 
-    /// An actor that provides `web` and whose user has the given color.
-    fn web_host(color: &str) -> Actor {
+    /// An actor that provides `service` and whose user has the given color.
+    fn service_host(service: &str, color: &str) -> Actor {
         let mut actor = Actor::new();
-        for (key, value) in [(key::SERVICES, "web"), ("user.color", color)] {
+        for (key, value) in [(key::SERVICES, service), ("user.color", color)] {
             actor
                 .add_attr_from_parts(key, value, Duration::from_secs(60))
                 .unwrap();
@@ -2432,13 +2485,35 @@ mod test {
         actor
     }
 
+    /// A TCP packet between two test addresses; `opening` says whether it opens a
+    /// connection.
+    fn tcp_packet(source_port: u16, dest_port: u16, opening: bool) -> PacketDesc {
+        let mut packet = PacketDesc::new_tcp(
+            "fd5a:5052:3000::1",
+            "fd5a:5052:3000::2",
+            source_port,
+            dest_port,
+        )
+        .unwrap();
+        packet.opening = opening;
+        packet
+    }
+
+    /// Each hit's rule and direction, in the order of `hits`.
+    fn rules_and_directions(hits: &[Hit]) -> Vec<(usize, Direction)> {
+        hits.iter()
+            .map(|hit| (hit.match_idx, hit.direction))
+            .collect()
+    }
+
     /// When both ends provide the service and both ports are the service's, a packet
     /// may be a request or a reply. A deny fires if it matches in either direction;
     /// a packet that no deny matches in either direction is still allowed.
     #[test]
     fn test_deny_matches_in_either_direction() {
-        let ctx = web_never_green_ctx();
-        let packet = PacketDesc::new_tcp("fd5a:5052:3000::1", "fd5a:5052:3000::2", 80, 80).unwrap();
+        // Never allow green users, allow everyone else.
+        let ctx = tcp_rules_ctx(&[(false, "web", 80, Some("green")), (true, "web", 80, None)]);
+        let packet = tcp_packet(80, 80, false);
         for (src, dst, denied_as) in [
             ("blue", "green", Some(Direction::Reverse)),
             ("green", "blue", Some(Direction::Forward)),
@@ -2446,7 +2521,11 @@ mod test {
             ("blue", "blue", None),
         ] {
             let decision = ctx
-                .eval_request(&web_host(src), &web_host(dst), &packet)
+                .eval_request(
+                    &service_host("web", src),
+                    &service_host("web", dst),
+                    &packet,
+                )
                 .unwrap();
             let actual = match &decision {
                 PartialEvalResult::Deny(FinalDeny::Deny(hits)) => {
@@ -2457,6 +2536,129 @@ mod test {
                 _ => panic!("unexpected decision for {src} -> {dst}: {decision:?}"),
             };
             assert_eq!(actual, denied_as, "{src} -> {dst}");
+        }
+    }
+
+    /// A rule that lets red clients use `web` lets the web host answer them, not
+    /// open connections to them: from the web port, a packet that opens a
+    /// connection matches nothing, and one that does not is allowed as a reply.
+    #[test]
+    fn test_opening_from_a_service_port_is_no_reply() {
+        let ctx = tcp_rules_ctx(&[(true, "web", 80, Some("red"))]);
+        let web = service_host("web", "green");
+        let client = service_host("ssh", "red");
+
+        let decision = ctx
+            .eval_request(&web, &client, &tcp_packet(80, 22, true))
+            .unwrap();
+        assert!(
+            matches!(decision, PartialEvalResult::Deny(FinalDeny::NoMatch(_))),
+            "{decision:?}"
+        );
+
+        let decision = ctx
+            .eval_request(&web, &client, &tcp_packet(80, 22, false))
+            .unwrap();
+        match decision {
+            PartialEvalResult::AllowWithoutRoute(hits) => {
+                assert_eq!(rules_and_directions(&hits), [(0, Direction::Reverse)]);
+            }
+            _ => panic!("expected allow as a reply, not {decision:?}"),
+        }
+    }
+
+    /// With a deny on the port it is sent to, the same opening is refused by that
+    /// deny: a deny is tried for every packet, in both directions.
+    #[test]
+    fn test_deny_fires_for_an_opening() {
+        let ctx = tcp_rules_ctx(&[
+            (true, "web", 80, Some("red")),
+            (false, "ssh", 22, Some("green")),
+            (false, "web", 80, Some("red")),
+        ]);
+        let decision = ctx
+            .eval_request(
+                &service_host("web", "green"),
+                &service_host("ssh", "red"),
+                &tcp_packet(80, 22, true),
+            )
+            .unwrap();
+        match decision {
+            PartialEvalResult::Deny(FinalDeny::Deny(hits)) => assert_eq!(
+                rules_and_directions(&hits),
+                [(1, Direction::Forward), (2, Direction::Reverse)]
+            ),
+            _ => panic!("expected a matching deny, not {decision:?}"),
+        }
+    }
+
+    /// Every compiled policy lets the visa service use a node's visa support
+    /// service (TCP 8183). That lets the node answer from that port, not open a
+    /// connection to the visa service's admin port (8182).
+    #[test]
+    fn test_opening_from_node_visa_support_is_no_reply() {
+        let ctx = EvalContext::new(Arc::new(load_policy("basic.bin2")));
+        let actor = |attrs: [(&str, &str); 2]| {
+            let mut actor = Actor::new();
+            for (key, value) in attrs {
+                actor
+                    .add_attr_from_parts(key, value, Duration::from_secs(60))
+                    .unwrap();
+            }
+            actor
+        };
+        let node = actor([(key::ROLE, ROLE_NODE), (key::SERVICES, "zpr/n0/vss")]);
+        let visa_service = actor([
+            (key::CN, "vs.zpr"),
+            (key::SERVICES, "/zpr/visaservice/admin"),
+        ]);
+
+        let decision = ctx
+            .eval_request(&node, &visa_service, &tcp_packet(8183, 8182, true))
+            .unwrap();
+        assert!(
+            matches!(decision, PartialEvalResult::Deny(FinalDeny::NoMatch(_))),
+            "{decision:?}"
+        );
+
+        let decision = ctx
+            .eval_request(&node, &visa_service, &tcp_packet(8183, 8182, false))
+            .unwrap();
+        match decision {
+            PartialEvalResult::AllowWithoutRoute(hits) => {
+                assert_eq!(rules_and_directions(&hits), [(6, Direction::Reverse)]);
+            }
+            _ => panic!("expected allow as a reply, not {decision:?}"),
+        }
+    }
+
+    /// Hits come as requests first, then replies, in policy order within each.
+    #[test]
+    fn test_requests_are_reported_before_replies() {
+        let ctx = tcp_rules_ctx(&[
+            (true, "web", 80, Some("red")),
+            (true, "ssh", 22, Some("green")),
+            (true, "web", 80, None),
+            (true, "ssh", 22, None),
+        ]);
+        let decision = ctx
+            .eval_request(
+                &service_host("web", "green"),
+                &service_host("ssh", "red"),
+                &tcp_packet(80, 22, false),
+            )
+            .unwrap();
+        match decision {
+            PartialEvalResult::AllowWithoutRoute(hits) => assert_eq!(
+                rules_and_directions(&hits),
+                [
+                    (1, Direction::Forward),
+                    (3, Direction::Forward),
+                    (0, Direction::Reverse),
+                    (2, Direction::Reverse),
+                ]
+            ),
+            _ => panic!("expected allow, not {decision:?}"),
         }
     }
 }
@@ -2582,10 +2784,12 @@ mod spots {
         actor
     }
 
-    // TRUSTED: test fixture; it fills in the three fields its contract states.
+    // TRUSTED: test fixture; it fills in the four fields its contract states.
     #[verifier::external_body]
-    fn request(number: u8, from: u16, to: u16) -> (request: PacketDesc)
-        ensures protocol(request) == number, source_port(request) == from, dest_port(request) == to,
+    fn packet(number: u8, from: u16, to: u16, opens: bool) -> (request: PacketDesc)
+        ensures
+            protocol(request) == number, source_port(request) == from, dest_port(request) == to,
+            opening(request) == opens,
     {
         PacketDesc {
             five_tuple: VsapiFiveTuple {
@@ -2597,7 +2801,16 @@ mod spots {
                 dest_port: to,
             },
             comm_flags: CommFlag::BiDirectional,
+            opening: opens,
         }
+    }
+
+    /// A packet that doesn't open a TCP connection.
+    fn request(number: u8, from: u16, to: u16) -> (request: PacketDesc)
+        ensures
+            protocol(request) == number, source_port(request) == from, dest_port(request) == to, !opening(request),
+    {
+        packet(number, from, to, false)
     }
 
     /// How a color rule matches between two hosts, worked out by hand: `src_ok` and `dst_ok` say whether that end
@@ -2607,7 +2820,7 @@ mod spots {
         let from_web = protocol(request) == 6 && source_port(request) == 80;
         if to_web && src_ok {
             Some(Direction::Forward)
-        } else if (!to_web || !allow) && from_web && dst_ok {
+        } else if (!allow || (!to_web && !opening(request))) && from_web && dst_ok {
             Some(Direction::Reverse)
         } else {
             None
@@ -2675,6 +2888,7 @@ mod spots {
                 }
         } by {
             reveal_with_fuel(matches_among, 3);
+            reveal_with_fuel(Seq::filter, 3);
             lemma_color_rule(rules[0], false, Color::Green, src, sc, sl, dst, dc, dl, request, vouched, now);
             lemma_color_rule(rules[1], true, Color::Red, src, sc, sl, dst, dc, dl, request, vouched, now);
         }
@@ -2814,6 +3028,126 @@ mod spots {
         }
     }
 
+    /// pdd_spot: a web host can't open a connection to red from the web port, though it can answer red from there
+    /// ([spot_reply_to_red_allowed] is the same packet, not an opening).
+    #[test]
+    fn spot_opening_is_no_reply() {
+        let ctx = color_ctx();
+        let (src, dst) = (host(Color::Blue, false), host(Color::Red, false));
+        let request = packet(6, 80, 40000, true);
+        proof { lemma_color_rules(ctx.rules(), attrs(src), Color::Blue, false, attrs(dst), Color::Red, false, request, ctx.vouched()); }
+        match ctx.eval_request(&src, &dst, &request) {
+            Ok(PartialEvalResult::Deny(FinalDeny::NoMatch(_))) => {}
+            _ => runtime_assert(false),
+        }
+    }
+
+    /// The rules of the examples on the order of hits: allow red to use `web` on port 80, allow everyone to use `web`
+    /// on port 22.
+    pub open spec fn are_two_port_rules(rules: Seq<CPolicy>) -> bool {
+        let second = rules[1];
+        &&& rules.len() == 2
+        &&& is_color_rule(rules[0], true, Color::Red)
+        &&& second.allow
+        &&& second.service_id@ == "web"@
+        &&& second.scopes@.len() == 1
+        &&& second.scopes@[0].protocol == 6
+        &&& second.scopes@[0].port == Some(22u16)
+        &&& second.client_conds@.len() == 0
+        &&& second.service_conds@.len() == 0
+        &&& second.signal is None
+    }
+
+    /// Under [are_two_port_rules], a packet from blue's port 80 to red's port 22 matches rule 0 as a reply and rule 1 as
+    /// a request, and the request comes first.
+    proof fn lemma_two_port_rules(
+        rules: Seq<CPolicy>, src: Map<Seq<char>, Attribute>, dst: Map<Seq<char>, Attribute>, request: PacketDesc,
+        vouched: Set<Seq<char>>,
+    )
+        requires
+            are_two_port_rules(rules), is_host(src, Color::Blue, false), is_host(dst, Color::Red, false),
+            vouched.contains("zpr"@),
+            protocol(request) == 6, source_port(request) == 80, dest_port(request) == 22, !opening(request),
+        ensures
+            forall|now: int| #[trigger] clock_read(now) ==> {
+                &&& all_matches(rules, false, src, dst, request, vouched, now) == Seq::<(int, Direction)>::empty()
+                &&& all_matches(rules, true, src, dst, request, vouched, now)
+                    == seq![(1int, Direction::Forward), (0int, Direction::Reverse)]
+            },
+    {
+        assert forall|now: int| #[trigger] clock_read(now) implies {
+            &&& all_matches(rules, false, src, dst, request, vouched, now) == Seq::<(int, Direction)>::empty()
+            &&& all_matches(rules, true, src, dst, request, vouched, now)
+                == seq![(1int, Direction::Forward), (0int, Direction::Reverse)]
+        } by {
+            reveal_with_fuel(matches_among, 3);
+            reveal_with_fuel(Seq::filter, 3);
+            lemma_color_rule(
+                rules[0], true, Color::Red, src, Color::Blue, false, dst, Color::Red, false, request, vouched, now,
+            );
+            // Rule 1 has no conditions, and its one scope fits the packet as a request.
+            assert(scope_fits(rules[1].scopes@[0], request, Direction::Forward));
+            assert(rule_match(rules[1], src, dst, request, vouched, now) == Some(Direction::Forward));
+            let found = seq![(0int, Direction::Reverse), (1int, Direction::Forward)];
+            assert(matches_among(rules, 2, true, src, dst, request, vouched, now) =~= found);
+            assert(found.drop_last() =~= seq![(0int, Direction::Reverse)]);
+            assert(found.drop_last().drop_last() =~= Seq::empty());
+            assert(matched_as(found, Direction::Forward) =~= seq![(1int, Direction::Forward)]);
+            assert(matched_as(found, Direction::Reverse) =~= seq![(0int, Direction::Reverse)]);
+        }
+    }
+
+    /// pdd_spot: a packet that rule 0 allows as a reply and rule 1 as a request is reported as a request first. The
+    /// rules are what the function requires of `ctx`, not an assumption; [spot_request_before_reply] runs it.
+    fn request_before_reply(ctx: &EvalContext)
+        requires are_two_port_rules(ctx.rules()), ctx.vouched().contains("zpr"@),
+    {
+        let (src, dst) = (host(Color::Blue, false), host(Color::Red, false));
+        let request = request(6, 80, 22);
+        proof { lemma_two_port_rules(ctx.rules(), attrs(src), attrs(dst), request, ctx.vouched()); }
+        match ctx.eval_request(&src, &dst, &request) {
+            Ok(PartialEvalResult::AllowWithoutRoute(hits)) => {
+                runtime_assert(hits.len() == 2);
+                runtime_assert(hits[0].match_idx == 1);
+                runtime_assert(matches!(hits[0].direction, Direction::Forward));
+                runtime_assert(hits[1].match_idx == 0);
+                runtime_assert(matches!(hits[1].direction, Direction::Reverse));
+            }
+            _ => runtime_assert(false),
+        }
+    }
+
+    /// pdd_refute: the contract doesn't let a reply be reported before a request, as policy order would have it.
+    #[cfg(pdd_refute = "reply_before_request")]
+    fn refute_reply_before_request(ctx: &EvalContext)
+        requires are_two_port_rules(ctx.rules()), ctx.vouched().contains("zpr"@),
+    {
+        let (src, dst) = (host(Color::Blue, false), host(Color::Red, false));
+        let request = request(6, 80, 22);
+        proof { lemma_two_port_rules(ctx.rules(), attrs(src), attrs(dst), request, ctx.vouched()); }
+        match ctx.eval_request(&src, &dst, &request) {
+            Ok(PartialEvalResult::AllowWithoutRoute(hits)) => {
+                runtime_assert(hits.len() == 2);
+                runtime_assert(matches!(hits[0].direction, Direction::Reverse)); // must fail: reply_before_request
+            }
+            _ => runtime_assert(false),
+        }
+    }
+
+    /// pdd_refute: the contract doesn't allow an opening as a reply.
+    #[cfg(pdd_refute = "opening_allowed_as_reply")]
+    #[test]
+    fn refute_opening_allowed_as_reply() {
+        let ctx = color_ctx();
+        let (src, dst) = (host(Color::Blue, false), host(Color::Red, false));
+        let request = packet(6, 80, 40000, true);
+        proof { lemma_color_rules(ctx.rules(), attrs(src), Color::Blue, false, attrs(dst), Color::Red, false, request, ctx.vouched()); }
+        match ctx.eval_request(&src, &dst, &request) {
+            Ok(PartialEvalResult::AllowWithoutRoute(_)) => {}
+            _ => runtime_assert(false), // must fail: opening_allowed_as_reply
+        }
+    }
+
     /// pdd_spot: GRE is denied even where TCP would be allowed.
     #[test]
     fn spot_other_protocol_denied() {
@@ -2878,6 +3212,15 @@ mod spots {
     }
 
     } // verus!
+
+    /// Runs [request_before_reply] on the policy it asks for.
+    #[test]
+    fn spot_request_before_reply() {
+        request_before_reply(&super::test::tcp_rules_ctx(&[
+            (true, "web", 80, Some("red")),
+            (true, "web", 22, None),
+        ]));
+    }
 }
 
 /// Examples that the verifier proves from the contracts of [EvalContext::approve_connection] and

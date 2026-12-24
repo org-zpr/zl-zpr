@@ -132,6 +132,9 @@ impl FiveTupleLookupTable {
         }
     }
 
+    /// The visa that admits a packet with the five-tuple `ft`, if any. If
+    /// several do, the one with the highest ID, whatever order they were
+    /// inserted in.
     pub fn find_match(&self, ft: VsapiFiveTuple) -> Option<VisaId> {
         match self.table.get().get(&ft.dest_addr) {
             None => return None,
@@ -322,15 +325,17 @@ pub fn overlap<T: PartialOrd>(range1: &RangeInclusive<T>, range2: &RangeInclusiv
 }
 
 impl Combinable for ProtoLookup {
+    /// The visas of both, one per protocol. Where both have a visa for a
+    /// protocol, the higher ID stays, so the result does not depend on which
+    /// visa was inserted first.
     fn combine(&self, other: &Self) -> Self {
-        let mut intersection = Vec::new();
-        for elem in other.proto_vec.iter() {
-            intersection.push(elem.clone());
-        }
+        let mut intersection = Vec::clone(&other.proto_vec);
 
         for proto_one in self.proto_vec.iter() {
-            if !intersection.iter().any(|p| p.proto == proto_one.proto) {
-                intersection.push(proto_one.clone())
+            match intersection.iter_mut().find(|p| p.proto == proto_one.proto) {
+                Some(existing) if existing.id < proto_one.id => *existing = proto_one.clone(),
+                Some(_) => (),
+                None => intersection.push(proto_one.clone()),
             }
         }
 
@@ -1565,6 +1570,40 @@ mod tests {
         assert_eq!(table.find_match(ft_diff_src_addr), Some(18));
         assert_eq!(table.find_match(ft_diff_dst_addr), Some(19));
         assert_eq!(table.find_match(ft), None);
+    }
+
+    /// Several visas that match one five-tuple: the one with the highest ID
+    /// is found, whichever order they were inserted in.
+    #[test]
+    fn test_the_highest_id_wins_among_overlapping_visas() {
+        let ft = |src_port, dst_port| {
+            make_ft(
+                [1u8; 16],
+                [2u8; 16],
+                vsapi_ip_number::TCP,
+                src_port,
+                dst_port,
+            )
+        };
+        let packet = ft(40000, 80);
+        // Exact, and with one or both ports wildcarded; every order.
+        let shapes = [(40000, 80), (0, 80), (40000, 0), (0, 0)];
+        for rotation in 0..shapes.len() {
+            for reversed in [false, true] {
+                let mut order = [0, 1, 2, 3];
+                order.rotate_left(rotation);
+                if reversed {
+                    order.reverse();
+                }
+                let table = FiveTupleLookupTable::new();
+                for index in order {
+                    let (src_port, dst_port) = shapes[index];
+                    let id = 10 + index as VisaId;
+                    table.insert_visa(id, ft(src_port, dst_port));
+                }
+                assert_eq!(table.find_match(packet), Some(13), "order {order:?}");
+            }
+        }
     }
 
     #[test]

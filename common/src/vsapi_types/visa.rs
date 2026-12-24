@@ -181,6 +181,20 @@ impl Visa {
     }
 }
 
+impl DockPep {
+    /// Whether the visa is for requests, sent from the client to the server.
+    ///
+    /// Only [EndpointT::Client] is a request. Everything else counts as a
+    /// reply, including [EndpointT::Any], so a visa with no role fails
+    /// closed. ICMP visas have no role: they name an exact type and code.
+    pub fn is_request(&self) -> bool {
+        match &self.pep {
+            DockPepType::TCP(pep) | DockPepType::UDP(pep) => pep.endpoint == EndpointT::Client,
+            DockPepType::ICMP(_) => false,
+        }
+    }
+}
+
 impl HasFiveTuple for DockPep {
     /// Get the FiveTuple from a Visa
     fn get_five_tuple(&self) -> VsapiFiveTuple {
@@ -502,6 +516,24 @@ mod tests {
             let udp = dock_pep(SRC_V4, DST_V4, DockPepType::UDP(tcp_pep));
             assert_eq!(round_trip(&udp), udp, "UDP with endpoint {endpoint:?}");
         }
+    }
+
+    /// Only the client role is a request; no role at all is not one.
+    #[test]
+    fn test_only_the_client_role_is_a_request() {
+        for (endpoint, is_request) in [
+            (EndpointT::Client, true),
+            (EndpointT::Server, false),
+            (EndpointT::Any, false),
+        ] {
+            let pep = TcpUdpPep::new(4242, 443, endpoint);
+            for pep in [DockPepType::TCP(pep.clone()), DockPepType::UDP(pep)] {
+                let pep = dock_pep(SRC_V4, DST_V4, pep);
+                assert_eq!(round_trip(&pep).is_request(), is_request, "{pep:?}");
+            }
+        }
+        let icmp = dock_pep(SRC_V4, DST_V4, DockPepType::ICMP(IcmpPep::new(8, 0)));
+        assert!(!icmp.is_request());
     }
 
     /// TCP and UDP share a wire struct but must not collapse into one another.

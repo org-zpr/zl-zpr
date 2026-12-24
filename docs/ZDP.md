@@ -535,9 +535,11 @@ First packet of a new flow (`fastpath.rs::actor_output_post_classify`):
    goes `Pending`.
 2. Further packets on a `Pending` entry are **dropped**, counted as
    `DroppedAwaitingBind`. (The RFC says buffer the most recent one.)
-3. The dock either matches an existing visa or asks the visa service, which
-   evaluates policy against classified attributes and returns a visa plus A2A
-   keying material.
+3. The dock either matches an existing visa, a request visa before a reply visa
+   (ZODE_LINKS.md, "A new flow takes a request visa first"), or asks the visa
+   service, which evaluates policy against classified attributes and returns a
+   visa plus A2A keying material. The visa request says whether the packet opens
+   a TCP connection (`PacketDesc.opening`).
 4. The dock allocates a Tether ID and answers with a `Bind Actor Address
    Response` carrying the traffic classifier, compression mode, and the peer's
    A2A public key. The adapter finalizes the ALT entry and re-injects the held
@@ -547,6 +549,16 @@ First packet of a new flow (`fastpath.rs::actor_output_post_classify`):
    DLT entry and returns the Stream ID to use. When the binding is removed or
    replaced, the node unbinds that entry with an `Unbind Egress Stream
    Indication` (type 13, [#283](https://github.com/org-zpr/zl-zipline/issues/283)).
+
+The traffic classifier starts with a flags byte: destination port present
+(`0x01`), source port present (`0x02`), IPv4 (`0x04`), and **request**
+(`0x08`), set when the stream's visa is for requests, from a client to a
+server. Unset on a TCP or UDP stream means that it is for replies, so a missing
+flag gets the stricter checks ("Delivery", below). The flag comes from the
+visa and plays no part in matching a packet. The node sends it to its own
+adapter in the `Bind Actor Address Response` (for the ALT) and the `Bind Egress
+Stream Request` (for the DLT). Neither message crosses a Zode link, so two
+Zodes never have to agree on it.
 
 This is the successor to **Visa Heralding** (6.4 §5.11), where the visa itself
 travelled hop by hop in `Visa Herald Request` messages with a hop count, each
@@ -601,6 +613,32 @@ sending. The counter is not by itself a sign of link loss. Recovery is the
 upstream's own visa cleanup (expiry, or the visa service's revocation on every
 Zode on the path) followed by a new visa request. `fastpath.rs::forward` still has a
 `TODO: policy enforcement` where the PEP's constraints should be applied.
+
+### Delivery
+
+The egress adapter (`fastpath.rs::actor_input`) looks up the Stream ID in the
+DLT, expands the packet, and checks it in this order. A packet that fails is
+dropped silently and counted.
+
+1. The A2A MICV (`MicvFailure`).
+2. The stream's traffic classifier (`ClassifierMismatch`).
+3. On a TCP or UDP stream without the request flag, the reply checks:
+   - a TCP packet with SYN set and ACK not set is dropped
+     (`ReplyStreamTcpOpening`, shown as `TCP Openings Dropped (Reply Stream)`);
+   - a UDP packet is dropped unless the ALT holds an `Active` entry for exactly
+     the reversed 5-tuple, bound under a request visa
+     (`ReplyStreamUdpUnrequested`, shown as `Unrequested UDP Dropped (Reply
+     Stream)`). A `Pending` entry does not count, nor does one bound under a
+     reply visa.
+
+The ports and the TCP flags come from one walk of the packet's headers
+(`classifier.rs`), so they cannot disagree. ICMP has no role and gets no reply
+check. Why the receiver checks this: SECURITY_MODEL.md, "The receiving Zode
+enforces a visa's role".
+
+A UDP packet delivered on a request stream is also noted in the record of
+received requests, which helps the Zode choose a visa for the reply
+(ZODE_LINKS.md, "A new flow takes a request visa first").
 
 ### Compression
 
@@ -714,6 +752,8 @@ All paths under `core/adapter/ph/src/` unless noted.
 | Datapath: ingress, egress, forwarding, encrypt/decrypt | `fastpath.rs`, `fastpath_io.rs`, `batch_io.rs` |
 | Packet buffer: metadata / headroom / body / tailroom | `packet.rs` |
 | 5-tuple classification | `classifier.rs` |
+| Traffic classifier with its request flag | `tc.rs`, `zdp.rs` (`traffic_classifier_flags`) |
+| The record of received UDP requests | `request_record.rs` |
 | Header compression and expansion | `compress.rs` |
 | Reliable-transport state machine | `zdpr.rs` |
 | Management plane: dispatch, handlers, senders | `mgmt/`, `mgmt_dispatch_worker.rs`, `mgmt_processor_worker.rs` |

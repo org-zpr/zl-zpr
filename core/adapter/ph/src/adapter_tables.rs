@@ -24,6 +24,9 @@ const DOCK_LOOKUP_TABLE_SIZE: usize = 1 << 20; // 1 million
 
 pub struct EltPep {
     pub compression_mode: CompressionMode,
+    /// Whether the stream is bound under a visa for requests
+    /// ([tc::Ip5TupleTc::is_request]).
+    pub is_request: bool,
     pub tether_id: StreamId,
     pub a2a_shared_secret: Option<x25519_dalek::SharedSecret>,
     pub a2a_micv_key: Option<[u8; blake3::KEY_LEN]>,
@@ -33,6 +36,7 @@ impl EltPep {
     /// Constructor for an EltPep. The a2a_micv_key is derived from the a2a_shared_secret, if present.
     pub fn new(
         compression_mode: CompressionMode,
+        is_request: bool,
         tether_id: StreamId,
         a2a_shared_secret: Option<x25519_dalek::SharedSecret>,
     ) -> Self {
@@ -41,6 +45,7 @@ impl EltPep {
             .map(|secret| blake3::derive_key(zdp::ZDP_A2A_MICV_KEY_CONTEXT, secret.as_bytes()));
         Self {
             compression_mode,
+            is_request,
             tether_id,
             a2a_shared_secret,
             a2a_micv_key,
@@ -184,6 +189,18 @@ impl EndpointLookupTable {
         self.table.get(five_tuple).map(EltEntryGuard)
     }
 
+    /// The ID of the stream bound under a visa for requests for exactly this
+    /// five-tuple, if there is one.  A pending stream does not count, nor does
+    /// one bound under a visa for replies.  The visa may have expired: the
+    /// stream's PFT entry has its expiry.
+    pub fn active_request_stream(&self, five_tuple: &FiveTuple) -> Option<StreamId> {
+        self.inspect(five_tuple, |entry| match entry {
+            EltEntry::Active(pep) if pep.is_request => Some(pep.tether_id),
+            _ => None,
+        })
+        .flatten()
+    }
+
     pub fn remove(&self, five_tuple: &FiveTuple) -> Result<EltEntry, RemoveError> {
         let (_, entry) = self.table.remove(five_tuple).ok_or(RemoveError::NotFound)?;
 
@@ -198,6 +215,32 @@ impl EndpointLookupTable {
         Ok(entry)
     }
 
+    /// Remove the entry for `five_tuple` if it is a stream bound under a visa
+    /// for replies, and return whether it was. A pending entry and one bound
+    /// for requests stay. The check and the removal are one atomic step, so
+    /// this never removes an entry that another worker or the management
+    /// plane has just put in place of the reply entry.
+    ///
+    /// Do not call it while holding an entry of this table: that can
+    /// deadlock ([DashMap::remove_if]).
+    ///
+    /// The stream itself stays bound, unused, until its visa ends. Like any
+    /// idle stream, it moves onto a visa that supersedes that one (J11).
+    // ponytail: a refused opening that alternates with replies on one
+    // five-tuple leaves one unused stream per round, until the reply visa
+    // or its last successor ends. A link's stream table holds about a
+    // million, and only a program on this host can do it. If that matters:
+    // keep the reply entry beside the pending one, and restore it when the
+    // bind is refused.
+    pub fn remove_active_reply(&self, five_tuple: &FiveTuple) -> bool {
+        self.table
+            .remove_if(
+                five_tuple,
+                |_, entry| matches!(entry, EltEntry::Active(pep) if !pep.is_request),
+            )
+            .is_some()
+    }
+
     /// Remove the Active entry whose tether id matches `tether_id`, if any,
     /// returning its five-tuple. Used when a peer withdraws a stream id
     /// (`StreamIdWithdrawal`): the withdrawn id is the tether id we send
@@ -207,16 +250,37 @@ impl EndpointLookupTable {
     pub fn remove_by_tether_id(&self, tether_id: StreamId) -> Option<FiveTuple> {
         // Find the key first and drop the iterator before removing:
         // removing while holding a DashMap ref deadlocks.
-        let five_tuple = self.table.iter().find_map(|entry| match entry.value() {
+        let five_tuple = self.find_by_tether_id(tether_id)?;
+        self.remove_active_tether(&five_tuple, tether_id)
+            .then_some(five_tuple)
+    }
+
+    /// The five-tuple of the Active entry whose tether id is `tether_id`.
+    fn find_by_tether_id(&self, tether_id: StreamId) -> Option<FiveTuple> {
+        self.table.iter().find_map(|entry| match entry.value() {
             EltEntry::Active(pep) if pep.tether_id == tether_id => Some(*entry.key()),
             _ => None,
-        })?;
+        })
+    }
 
-        self.remove(&five_tuple).ok().map(|_| five_tuple)
+    /// Remove the entry for `five_tuple` if it is Active with the tether id
+    /// `tether_id`, and return whether it was. The check and the removal are
+    /// one atomic step: since [Self::find_by_tether_id] returned the
+    /// five-tuple, a TCP opening may have put a new entry in place of the old
+    /// one ([Self::remove_active_reply]), and that entry must stay.
+    fn remove_active_tether(&self, five_tuple: &FiveTuple, tether_id: StreamId) -> bool {
+        self.table
+            .remove_if(
+                five_tuple,
+                |_, entry| matches!(entry, EltEntry::Active(pep) if pep.tether_id == tether_id),
+            )
+            .is_some()
     }
 }
 
 pub struct DltPep {
+    /// The flow the stream admits, and whether it is for requests
+    /// ([tc::Ip5TupleTc::is_request]).
     pub tc: tc::Ip5TupleTc,
     pub a2a_shared_secret: Option<x25519_dalek::SharedSecret>,
     pub a2a_micv_key: Option<[u8; blake3::KEY_LEN]>,
@@ -381,11 +445,13 @@ pub mod test {
     }
 
     /// Insert an Active ELT entry for `five_tuple` bound to `tether_id`,
-    /// going through the real Pending -> Active lifecycle.
-    fn insert_active(
+    /// under a visa for requests if `is_request`, going through the real
+    /// Pending -> Active lifecycle.
+    pub fn insert_active(
         elt: &EndpointLookupTable,
         txn_mgr: &Arc<TxnMgr>,
         five_tuple: FiveTuple,
+        is_request: bool,
         tether_id: StreamId,
     ) {
         let txn = txn_mgr.try_open().unwrap();
@@ -393,7 +459,7 @@ pub mod test {
             .unwrap();
         elt.set_active(
             &five_tuple,
-            EltPep::new(CompressionMode::default(), tether_id, None),
+            EltPep::new(CompressionMode::default(), is_request, tether_id, None),
         )
         .unwrap();
     }
@@ -407,8 +473,8 @@ pub mod test {
         let txn_mgr = Arc::new(TxnMgr::new());
         let ft_a = five_tuple(1000);
         let ft_b = five_tuple(2000);
-        insert_active(&elt, &txn_mgr, ft_a, 10);
-        insert_active(&elt, &txn_mgr, ft_b, 20);
+        insert_active(&elt, &txn_mgr, ft_a, false, 10);
+        insert_active(&elt, &txn_mgr, ft_b, false, 20);
 
         assert_eq!(elt.remove_by_tether_id(10), Some(ft_a));
         assert!(elt.get(&ft_a).is_none(), "matched entry must be removed");
@@ -421,7 +487,7 @@ pub mod test {
         let elt = EndpointLookupTable::new();
         let txn_mgr = Arc::new(TxnMgr::new());
         let ft = five_tuple(1000);
-        insert_active(&elt, &txn_mgr, ft, 10);
+        insert_active(&elt, &txn_mgr, ft, false, 10);
 
         assert_eq!(elt.remove_by_tether_id(99), None);
         assert!(elt.get(&ft).is_some(), "non-matching entry must survive");
@@ -441,6 +507,34 @@ pub mod test {
         assert!(elt.get(&ft).is_some(), "pending entry must survive");
     }
 
+    /// A withdrawal finds the entry and then removes it. If a TCP opening
+    /// replaces the entry between the two steps, the new entry stays, both
+    /// while its bind is pending and once it is active.
+    #[test]
+    fn test_withdrawal_keeps_an_entry_that_replaced_the_withdrawn_one() {
+        let elt = EndpointLookupTable::new();
+        let txn_mgr = Arc::new(TxnMgr::new());
+        let ft = five_tuple(1000);
+        insert_active(&elt, &txn_mgr, ft, false, 10);
+        assert_eq!(elt.find_by_tether_id(10), Some(ft));
+
+        // The opening ends the reply entry and starts a new bind.
+        assert!(elt.remove_active_reply(&ft));
+        let txn = txn_mgr.try_open().unwrap();
+        elt.insert_pending(ft, new_heap_packet(), &txn).unwrap();
+        assert!(!elt.remove_active_tether(&ft, 10));
+        assert_eq!(elt.lookup_pending(&txn).unwrap(), ft);
+
+        // The bind completes with another tether id.
+        let pep = EltPep::new(CompressionMode::default(), true, 11, None);
+        elt.set_active(&ft, pep).unwrap();
+        assert!(!elt.remove_active_tether(&ft, 10));
+        assert_eq!(elt.active_request_stream(&ft), Some(11));
+
+        // The entry's own withdrawal still removes it.
+        assert_eq!(elt.remove_by_tether_id(11), Some(ft));
+    }
+
     /// A removal must hide only its own entry, and an insert after it must
     /// be visible through both guarded and inspecting reads. From upstream
     /// #1413. Sequential only: it does not reproduce the concurrent
@@ -448,7 +542,7 @@ pub mod test {
     #[test]
     fn test_dlt_remove_then_insert_is_visible() {
         let dlt = DockLookupTable::new();
-        let pep = || DltPep::new(tc::Ip5TupleTc::new(five_tuple(1000)), None);
+        let pep = || DltPep::new(tc::Ip5TupleTc::new(five_tuple(1000), false), None);
         let removed = dlt.insert(pep()).unwrap();
         let retained = dlt.insert(pep()).unwrap();
 
@@ -471,7 +565,10 @@ pub mod test {
     fn test_dlt_remove_keeps_old_guards_valid() {
         let dlt = DockLookupTable::new();
         let id = dlt
-            .insert(DltPep::new(tc::Ip5TupleTc::new(five_tuple(1000)), None))
+            .insert(DltPep::new(
+                tc::Ip5TupleTc::new(five_tuple(1000), false),
+                None,
+            ))
             .unwrap();
         let old_guard = dlt.get(id).unwrap();
 
@@ -484,7 +581,7 @@ pub mod test {
 
     /// A DLT entry for the five-tuple with source port `src_port`.
     fn dlt_pep(src_port: u16) -> DltPep {
-        DltPep::new(tc::Ip5TupleTc::new(five_tuple(src_port)), None)
+        DltPep::new(tc::Ip5TupleTc::new(five_tuple(src_port), false), None)
     }
 
     /// Remove `tether_id`'s entry and wait until its slot is free again,
@@ -573,7 +670,10 @@ pub mod test {
     fn test_dlt_remove_absent_id_is_noop() {
         let dlt = DockLookupTable::new();
         let id = dlt
-            .insert(DltPep::new(tc::Ip5TupleTc::new(five_tuple(1000)), None))
+            .insert(DltPep::new(
+                tc::Ip5TupleTc::new(five_tuple(1000), false),
+                None,
+            ))
             .unwrap();
         dlt.remove(id);
 
