@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use std::env;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zplc::compilation::{CompilationBuilder, OutputFormat};
 use zplc::dumpv2::dump_v2;
@@ -1653,10 +1653,23 @@ fn test_node_zpr_address_still_emits_join_condition() {
 /// is written to a temp directory so each case needs no fixture file of its own.
 /// Returns the inner policy bytes, or the compilation error text.
 fn compile_mv_tags(name: &str, zpl: &str, temp: &TempDir) -> Result<Vec<u8>, String> {
+    let config = get_zpl_dir().join("multi-valued-tags.zplc");
+    compile_zpl_text(name, zpl, &config, temp)
+}
+
+/// Compile ZPL source text against the configuration file `config`. The source is
+/// written to `temp` as `<name>.zpl`. Returns the inner policy bytes, or the
+/// compilation error text.
+fn compile_zpl_text(
+    name: &str,
+    zpl: &str,
+    config: &Path,
+    temp: &TempDir,
+) -> Result<Vec<u8>, String> {
     let zpl_path = temp.path.join(format!("{name}.zpl"));
     std::fs::write(&zpl_path, zpl).expect("write zpl source");
     let mut comp = CompilationBuilder::new(zpl_path)
-        .config(&get_zpl_dir().join("multi-valued-tags.zplc"))
+        .config(config)
         .output_format(OutputFormat::V2)
         .output_directory(&temp.path)
         .build();
@@ -1786,6 +1799,90 @@ fn test_multi_valued_requirements_combine() {
             tag_requirements(&want),
             "case {name} must require the same tags as its set form"
         );
+    }
+}
+
+/// The sorted `device.tags` values of every join policy that has a `device.tags`
+/// condition, one entry per join policy.
+fn join_tag_values(pbytes: &[u8]) -> Vec<Vec<String>> {
+    let rdr = capnp::serialize::read_message(
+        &mut Cursor::new(pbytes),
+        capnp::message::ReaderOptions::new(),
+    )
+    .expect("decode policy");
+    let policy = rdr.get_root::<policy_capnp::policy::Reader>().unwrap();
+    policy
+        .get_join_policies()
+        .unwrap()
+        .iter()
+        .map(|jp| attr_tuples(jp.get_match().unwrap()))
+        .filter(|conds| conds.iter().any(|(k, _, _)| k == "device.tags"))
+        .map(|conds| device_tags(&conds))
+        .collect()
+}
+
+#[test]
+fn test_empty_provider_value_never_joins_real_values() {
+    // An empty value in a `.zplc` provider list means "the key is present". It must
+    // not end up beside a real value: `HAS ["", "server"]` is not a requirement
+    // anyone can mean, and a reader may take it for "any value".
+    const SSH_SERVICE: &str = "[services.ssh]\n";
+    const NODE_CN: &str = r#"["device.zpr.adapter.cn", "node.zpr.org"]"#;
+    const PLAIN_SSH: &str = "define ssh as a service.\n";
+    const ALLOW: &str = "allow device.tags:'phone' devices to access ssh.\n";
+
+    // (case, config text to extend, text to add after it, service definition,
+    //  expected `device.tags` values of each join policy that has any)
+    let cases: [(&str, &str, &str, &str, &[&[&str]]); 4] = [
+        (
+            "empty-config-valued-zpl",
+            SSH_SERVICE,
+            "provider = [[\"device.tags\", \"\"]]\n",
+            MV_SSH,
+            &[&["server"]],
+        ),
+        (
+            "both-in-config",
+            SSH_SERVICE,
+            "provider = [[\"device.tags\", \"\"], [\"device.tags\", \"admin\"]]\n",
+            PLAIN_SSH,
+            &[&["admin"]],
+        ),
+        (
+            "only-empty",
+            SSH_SERVICE,
+            "provider = [[\"device.tags\", \"\"]]\n",
+            PLAIN_SSH,
+            &[&[]],
+        ),
+        (
+            "node",
+            NODE_CN,
+            ", [\"device.tags\", \"\"], [\"device.tags\", \"relay\"]",
+            MV_SSH,
+            &[&["relay"], &["server"]],
+        ),
+    ];
+
+    let temp = TempDir::new("empty-provider-value");
+    let base = std::fs::read_to_string(get_zpl_dir().join("multi-valued-tags.zplc")).unwrap();
+    // The base configuration names its certificate relative to itself.
+    std::fs::copy(
+        get_zpl_dir().join("ca-cert.pem"),
+        temp.path.join("ca-cert.pem"),
+    )
+    .unwrap();
+    for (name, anchor, addition, service, want) in cases {
+        assert!(base.contains(anchor), "case {name}: anchor not in config");
+        let config = temp.path.join(format!("{name}.zplc"));
+        let config_text = base.replacen(anchor, &format!("{anchor}{addition}"), 1);
+        std::fs::write(&config, config_text).unwrap();
+
+        let policy = compile_zpl_text(name, &format!("{service}{ALLOW}"), &config, &temp)
+            .unwrap_or_else(|e| panic!("case {name} must compile: {e}"));
+        let mut got = join_tag_values(&policy);
+        got.sort();
+        assert_eq!(got, want, "case {name}: wrong join requirements");
     }
 }
 

@@ -87,8 +87,16 @@ pub fn contains_exactly<S: AsRef<str>>(attr_exp: &AttrExp, vals: &[S]) -> bool {
     m == n
 }
 
+/// True if `attr_exp` carries no value: an empty list, or a single empty string.
+///
+/// An empty string beside a real value does not count. Treating `["", "server"]` as
+/// "no value" would drop the requirement for `server`, so a HAS would match any value.
 fn is_empty_value(attr_exp: &AttrExp) -> bool {
-    attr_exp.value.is_empty() || attr_exp.value[0].is_empty()
+    match attr_exp.value.as_slice() {
+        [] => true,
+        [value] => value.is_empty(),
+        _ => false,
+    }
 }
 
 impl JPolicy {
@@ -243,6 +251,28 @@ mod tests {
         assert!(is_empty_value(&empty));
         assert!(is_empty_value(&empty_str));
         assert!(!is_empty_value(&non_empty));
+
+        // The position of the empty string must not matter: a real value beside it
+        // makes the list a requirement, whichever comes first.
+        let empty_first = AttrExp {
+            key: "k".to_string(),
+            op: AttrOp::Eq,
+            value: vec!["".to_string(), "a".to_string()],
+        };
+        assert!(!is_empty_value(&empty_first));
+    }
+
+    // HAS with an empty string beside a real value must not match any value: that
+    // would drop the real requirement and let any holder of the key join.
+    #[test]
+    fn test_jpolicy_has_mixed_empty_value_is_not_any_value() {
+        let other = [attr("k1", vec!["nobody"])];
+        assert!(!jpolicy(AttrOp::Has, vec!["", "server"]).matches(&other, |_| true));
+        assert!(!jpolicy(AttrOp::Has, vec!["server"]).matches(&other, |_| true));
+
+        // Key presence, in both of its spellings, still matches any value.
+        assert!(jpolicy(AttrOp::Has, vec![]).matches(&other, |_| true));
+        assert!(jpolicy(AttrOp::Has, vec![""]).matches(&other, |_| true));
     }
 
     #[test]

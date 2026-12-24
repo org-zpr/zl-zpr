@@ -448,6 +448,10 @@ port = 80
 provider = [[ "device.zpr.adapter.cn", "foo.blah"]]
 ```
 
+An empty value, eg `["device.tags", ""]`, requires only that the attribute is
+present, whatever its value. It adds nothing if the ZPL or the same list also
+gives a real value for that attribute: the real value is what is required.
+
 If you need a static address for a service, do NOT put the address in the
 policy — an authored `["zpr.addr", ...]` provider attribute is a compile
 error. Instead, declare a trusted service that returns `device.zpr_addr` for
