@@ -74,6 +74,13 @@ port = 7100
 [services.TcpZb]
 protocol = "tcp-zb"
 
+[protocols.tcp-reused]
+l4protocol = "TCP"
+port = 7103
+
+[services.TcpReusedZb]
+protocol = "tcp-reused"
+
 [protocols.tcp-control]
 l4protocol = "TCP"
 port = 7101

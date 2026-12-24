@@ -3938,7 +3938,8 @@ mod tests {
     }
 
     /// With only a reply visa held, a packet that opens a TCP connection asks
-    /// the visa service, and its answer (SYN and ACK) takes the reply visa.
+    /// the visa service. If that refuses, the reply visa is still held, and
+    /// packets that are not opening (SYN and ACK, ACK) take it.
     #[tokio::test(flavor = "local")]
     async fn test_a_tcp_opening_never_takes_a_reply_visa() {
         let (asm, _egress_rx, _hairpin_rx, actor) =
@@ -3948,10 +3949,13 @@ mod tests {
             bind(&asm, actor, &packet_from_53(40000, Some(0x02))),
             BindOutcome::AsksTheVisaService
         );
-        assert_eq!(
-            bind(&asm, actor, &packet_from_53(40000, Some(0x12))),
-            BindOutcome::Uses(REPLY_VISA)
-        );
+        requested_visa_denied(&asm, actor, BIND_TXN);
+        for not_opening in [0x12, 0x10] {
+            assert_eq!(
+                bind(&asm, actor, &packet_from_53(40000, Some(not_opening))),
+                BindOutcome::Uses(REPLY_VISA)
+            );
+        }
     }
 
     /// A visa service that answers the request for an opening packet with a

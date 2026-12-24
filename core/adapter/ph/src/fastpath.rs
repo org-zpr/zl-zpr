@@ -306,6 +306,19 @@ impl FastpathWorker {
             return;
         }
 
+        // The receiving Zode drops a packet that opens a TCP connection on a
+        // stream for replies. So such a packet ends a reply entry left by an
+        // earlier connection with the same addresses and ports, finds no
+        // entry below, and is bound as a new flow (zl-zipline#384). If a
+        // reply's pending bind completes between this step and the lookup
+        // below, this one packet is still lost, and TCP's retry ends the entry.
+        if classification.is_opening() {
+            let five_tuple = pkt.metadata().five_tuple();
+            if self.asm.elt.remove_active_reply(five_tuple) {
+                debug!(target: DATAPATH, "TCP opening ends the reply stream entry for {five_tuple}");
+            }
+        }
+
         self.actor_output_post_classify(pkt, /* allow_bind_request */ true);
     }
 
@@ -2845,6 +2858,230 @@ mod test {
             insert_active(&asm.elt, &txn_mgr, request.reverse(), true, 1);
             assert_eq!(on_reply_stream(), Ok(()));
             assert!(!recorded(&request));
+        }
+    }
+
+    /// The stream IDs the actor-output tests bind: the one their entry
+    /// starts with, and one bound for the same flow later.
+    const OLD_STREAM: StreamId = 1;
+    const NEW_STREAM: StreamId = 2;
+
+    /// A Zode whose local actor can send on [OLD_STREAM] and [NEW_STREAM],
+    /// both bound to a Zode link.
+    struct ActorOutput {
+        worker: FastpathWorker,
+        /// The bind requests the worker makes.
+        bind_requests: crate::two_way_queue::Receiver<
+            crate::queues::AdapterManagerMessage,
+            crate::packet::PacketBuffer,
+        >,
+        txn_mgr: Arc<crate::mgmt::txn_mgr::TxnMgr>,
+    }
+
+    /// What became of a packet of the local actor's.
+    #[derive(Debug, PartialEq)]
+    enum Output {
+        /// Sent on the stream its flow is bound to.
+        Sent,
+        /// A bind was asked for with it.
+        BindRequested,
+        /// Dropped, and counted with this counter.
+        Dropped(FastpathCounterType),
+    }
+
+    impl ActorOutput {
+        fn new() -> Self {
+            use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+            use crate::forwarding_tables::PftPep;
+            use crate::link_state::LinkState;
+            use crate::peer_table::test::insert_zode_peer_with_verified_cn;
+            let (bind_tx, bind_requests) = crate::two_way_queue::two_way_queue(8);
+            let asm = Arc::new(create_assembly(TestAssemblyBuilder {
+                adapter_manager_factory: Some(crate::queues::AdapterManagerFactory::new(bind_tx)),
+                ..TestAssemblyBuilder::new()
+            }));
+            // The local actor's link must be the first in the table.
+            let (actor, _dock) = asm
+                .peer_table
+                .insert_internal_peer_pair(|_, _| std::future::pending::<()>());
+            let zode_link = insert_zode_peer_with_verified_cn(&asm, "peer.zpr", LinkState::Active);
+            let expires = SystemTime::now() + Duration::from_secs(3600);
+            for stream in [OLD_STREAM, NEW_STREAM] {
+                let pep = PftPep::new(ForwardingEntry(zode_link, 100 + stream), 7000, expires);
+                let actor = asm.peer_table.get(actor.get()).unwrap();
+                assert_eq!(actor.pft.insert(pep).ok(), Some(stream));
+            }
+            Self {
+                worker: test_worker(asm),
+                bind_requests,
+                txn_mgr: Arc::new(crate::mgmt::txn_mgr::TxnMgr::new()),
+            }
+        }
+
+        /// The sending table.
+        fn elt(&self) -> &crate::adapter_tables::EndpointLookupTable {
+            &self.worker.asm.elt
+        }
+
+        /// Bind `flow` to `stream`, under a visa for requests if
+        /// `is_request`.
+        fn bind(&self, flow: &crate::defs::FiveTuple, is_request: bool, stream: StreamId) {
+            crate::adapter_tables::test::insert_active(
+                self.elt(),
+                &self.txn_mgr,
+                *flow,
+                is_request,
+                stream,
+            );
+        }
+
+        /// Mark `flow` as waiting for a bind, as the adapter manager does.
+        fn bind_pending(&self, flow: &crate::defs::FiveTuple) -> crate::mgmt::txn_mgr::TxnHandle {
+            let txn = self.txn_mgr.try_open().unwrap();
+            self.elt()
+                .insert_pending(*flow, crate::mgmt::core::new_heap_packet(), &txn)
+                .unwrap();
+            txn
+        }
+
+        /// The stream `flow` is bound to, if any.
+        fn stream_of(&self, flow: &crate::defs::FiveTuple) -> Option<StreamId> {
+            self.elt()
+                .inspect(flow, |entry| match entry {
+                    EltEntry::Active(pep) => Some(pep.tether_id),
+                    EltEntry::Pending(..) => None,
+                })
+                .flatten()
+        }
+
+        /// Send a packet of `flow` from the local actor. `tcp_flags` is used
+        /// only if the flow is TCP. The packet must have exactly one outcome.
+        fn send(&mut self, flow: &crate::defs::FiveTuple, tcp_flags: u8) -> Output {
+            self.worker.batch_counters = Default::default();
+            let mut pkt = Packet::new(Box::new([0u8; PACKET_BUFFER_SIZE]), 64);
+            pkt.put(&packet_of_flow(flow, tcp_flags)[..]);
+
+            self.worker.actor_output(pkt);
+
+            let mut outcomes = Vec::new();
+            while self.bind_requests.try_recv().is_some() {
+                outcomes.push(Output::BindRequested);
+            }
+            for _ in self.worker.substrate_egress_q.drain(..) {
+                outcomes.push(Output::Sent);
+            }
+            for (counter_type, counter) in self.worker.batch_counters.iter() {
+                // Counts a requested bind, which is no drop.
+                if counter.get_count() != 0 && counter_type != FastpathCounterType::ActorSlowpath {
+                    outcomes.push(Output::Dropped(counter_type));
+                }
+            }
+            assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+            outcomes.pop().unwrap()
+        }
+    }
+
+    /// The TCP packets that do not open a connection.
+    const NOT_OPENING: [u8; 5] = {
+        use tcp_flags::*;
+        [SYN | ACK, ACK, PSH | ACK, FIN | ACK, RST]
+    };
+
+    /// A TCP packet that opens a connection is not sent on a reply stream
+    /// already bound for its five-tuple: it ends the entry and asks for a
+    /// bind. Every other TCP packet uses the entry and leaves it.
+    #[tokio::test(flavor = "local")]
+    async fn test_only_a_tcp_opening_ends_a_reply_entry() {
+        for l3_type in [L3Type::Ipv4, L3Type::Ipv6] {
+            let flow = service_to_client(l3_type, net_defs::ip_number::TCP);
+            let mut zode = ActorOutput::new();
+            zode.bind(&flow, false, OLD_STREAM);
+            for flags in NOT_OPENING {
+                assert_eq!(zode.send(&flow, flags), Output::Sent, "flags {flags:#x}");
+                assert_eq!(zode.stream_of(&flow), Some(OLD_STREAM));
+            }
+
+            let syn = zode.send(&flow, tcp_flags::SYN);
+
+            assert_eq!(syn, Output::BindRequested, "{flow}");
+            assert!(zode.elt().get(&flow).is_none());
+        }
+    }
+
+    /// An opening uses an entry bound for requests, and leaves it.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_tcp_opening_uses_a_request_entry() {
+        let flow = service_to_client(L3Type::Ipv6, net_defs::ip_number::TCP);
+        let mut zode = ActorOutput::new();
+        zode.bind(&flow, true, OLD_STREAM);
+
+        for _ in 0..2 {
+            assert_eq!(zode.send(&flow, tcp_flags::SYN), Output::Sent);
+            assert_eq!(zode.stream_of(&flow), Some(OLD_STREAM));
+        }
+    }
+
+    /// While a bind is pending, an opening is dropped and counted, and asks
+    /// for no second bind.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_tcp_opening_leaves_a_pending_entry() {
+        let flow = service_to_client(L3Type::Ipv6, net_defs::ip_number::TCP);
+        let mut zode = ActorOutput::new();
+        let txn = zode.bind_pending(&flow);
+
+        assert_eq!(
+            zode.send(&flow, tcp_flags::SYN),
+            Output::Dropped(FastpathCounterType::DroppedAwaitingBind)
+        );
+        assert_eq!(zode.elt().lookup_pending(&txn).unwrap(), flow);
+        assert!(zode.elt().get(&flow).is_some());
+    }
+
+    /// UDP has no opening packet: it uses a reply entry and leaves it.
+    #[tokio::test(flavor = "local")]
+    async fn test_udp_uses_a_reply_entry() {
+        let flow = service_to_client(L3Type::Ipv6, net_defs::ip_number::UDP);
+        let mut zode = ActorOutput::new();
+        zode.bind(&flow, false, OLD_STREAM);
+
+        assert_eq!(zode.send(&flow, 0), Output::Sent);
+        assert_eq!(zode.stream_of(&flow), Some(OLD_STREAM));
+    }
+
+    /// The withdrawal of the reply stream an opening left behind finds no
+    /// entry: neither before the opening's own bind is done, nor after, when
+    /// the same five-tuple is bound to another stream.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_late_withdrawal_spares_the_entry_an_opening_bound() {
+        let flow = service_to_client(L3Type::Ipv6, net_defs::ip_number::TCP);
+        let mut zode = ActorOutput::new();
+        zode.bind(&flow, false, OLD_STREAM);
+        assert_eq!(zode.send(&flow, tcp_flags::SYN), Output::BindRequested);
+        assert_eq!(zode.elt().remove_by_tether_id(OLD_STREAM), None);
+
+        zode.bind(&flow, true, NEW_STREAM);
+
+        assert_eq!(zode.elt().remove_by_tether_id(OLD_STREAM), None);
+        assert_eq!(zode.stream_of(&flow), Some(NEW_STREAM));
+        assert_eq!(zode.send(&flow, tcp_flags::SYN), Output::Sent);
+    }
+
+    /// A refused opening does not end the replies on its five-tuple: the next
+    /// packet that is not an opening asks for a bind again, and so does a
+    /// retry of the opening.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_refused_opening_lets_the_flow_bind_again() {
+        let flow = service_to_client(L3Type::Ipv6, net_defs::ip_number::TCP);
+        let mut zode = ActorOutput::new();
+        for next in NOT_OPENING.into_iter().chain([tcp_flags::SYN]) {
+            zode.bind(&flow, false, OLD_STREAM);
+            assert_eq!(zode.send(&flow, tcp_flags::SYN), Output::BindRequested);
+            let txn = zode.bind_pending(&flow);
+            crate::mgmt::adapter::deny_tether(&zode.worker.asm, &txn, "policy error").unwrap();
+
+            let sent = zode.send(&flow, next);
+
+            assert_eq!(sent, Output::BindRequested, "flags {next:#x}");
         }
     }
 
