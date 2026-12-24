@@ -433,15 +433,14 @@ pub(crate) mod tests {
     #[test]
     fn roles() {
         let role = |visa: &Visa| visa_role(visa, &zb(), &local());
-        let tcp = |src, dst| {
-            port_visa(
-                1,
-                DockPepType::TCP,
-                src,
-                dst,
-                EndpointT::Any,
-                never_expires(),
-            )
+        // As the visa service mints them: the client has the wildcard port.
+        let tcp = |src: (IpAddr, u16), dst| {
+            let endpoint = if src.1 == 0 {
+                EndpointT::Client
+            } else {
+                EndpointT::Server
+            };
+            port_visa(1, DockPepType::TCP, src, dst, endpoint, never_expires())
         };
         // Both VS-API flows of the dock address; the source is local too,
         // for the request, but vs-api comes first.

@@ -19,7 +19,9 @@ use crate::visa_table::{StreamBinding, VisaTable, VisaTableError};
 
 use dashmap::DashMap;
 use std::num::NonZero;
-use zpr::vsapi_types::{CommFlag, PacketDesc, VisaRequest, VsapiFiveTuple, vsapi_ip_number};
+use zpr::vsapi_types::{
+    CommFlag, PacketDesc, VisaDecision, VisaRequest, VsapiFiveTuple, vsapi_ip_number,
+};
 use zpr_utils::net_defs::IpAddress;
 
 /// State of an in-progress inbound bind or stream ID request.
@@ -180,14 +182,9 @@ pub fn bind_actor_address(
         return requested_visa_denied(asm, ingress_link_id, txn_id);
     }
 
-    // Check if we already have a visa which matches this traffic. Under the
-    // write lock: the match ejects an expired visa (zl-zipline#271).
+    // Check if we already have a visa which this traffic may use.
 
-    let matched = asm.update_visa_table_and_withdraw(|visa_table, peer_table| {
-        visa_table.match_traffic(peer_table, &five_tuple, asm.vs_clock.now())
-    });
-
-    if let Some(matched_visa_id) = matched {
+    if let Some(matched_visa_id) = held_visa_for(asm, &five_tuple, opening) {
         // We matched a visa we already have.
 
         let egress_link_id_query = visa_mgmt::get_egress_link_for_visa(asm, matched_visa_id);
@@ -264,6 +261,31 @@ pub fn bind_actor_address(
     bind_st_entry.insert(BindRequestState::AwaitingVisaResponse(jh));
 }
 
+/// The visa this Zode already holds that a new flow may be bound under at
+/// once, if any. `five_tuple` and `opening` describe the flow's first packet,
+/// as in [visa_request_for].
+///
+/// A request visa is always preferred, and an opening TCP packet never gets a
+/// reply visa ([VisaTable::match_traffic]). A UDP packet has no flag that says
+/// whether it is a reply, so it gets a reply visa only if this Zode has the
+/// request it answers on record ([crate::request_record]), which uses the
+/// entry up. Otherwise the caller asks the visa service.
+///
+/// Runs under the visa table's write lock: the match ejects an expired visa
+/// (zl-zipline#271).
+fn held_visa_for(asm: &Assembly, five_tuple: &FiveTuple, opening: bool) -> Option<VisaId> {
+    asm.update_visa_table_and_withdraw(|visa_table, peer_table| {
+        let (matched, withdrawn) =
+            visa_table.match_traffic(peer_table, five_tuple, opening, asm.vs_clock.now());
+        let usable = matched.filter(|&visa_id| {
+            let needs_a_request = five_tuple.l4_protocol == vsapi_ip_number::UDP
+                && visa_table.get(visa_id).is_some_and(|visa| visa.is_reply());
+            !needs_a_request || asm.received_udp_requests.take(five_tuple)
+        });
+        (usable, withdrawn)
+    })
+}
+
 /// The visa request for a new flow whose first packet has the given
 /// five-tuple. `opening` says whether that packet opens a TCP connection
 /// ([classifier::ClassifierResult::is_opening]).
@@ -302,39 +324,70 @@ async fn visa_request_task(
     visa_req: VisaRequest,
 ) {
     wait_for_loss_reports(&asm).await;
+    let opening = visa_req.pdesc.opening;
     let result = asm.vsconn.as_ref().unwrap().visa_request(visa_req).await;
     if !bind_awaits_visa(&asm, ingress_link_id, txn_id) {
         return;
     }
     match result {
-        Ok(zpr::vsapi_types::VisaDecision::Allowed(visa)) => {
-            let visa_id = match visa_mgmt::insert_visa(&asm, visa) {
+        Ok(decision) => visa_request_answered(&asm, ingress_link_id, txn_id, opening, decision),
+
+        Err(err) => {
+            asm.counters.management[ManagementCounterType::VisaRequestError].increment();
+            error!(target: FLOW_MGMT, "visa request error: {err}");
+            requested_visa_denied(&asm, ingress_link_id, txn_id)
+        }
+    }
+}
+
+/// Act on the visa service's answer to the visa request of a bind: install
+/// the visa it granted and go on with the bind, or refuse the bind.
+/// `opening` is what the request said about the flow's first packet.
+///
+/// An opening packet is never bound under a reply visa. A visa service that
+/// ignores `opening` can grant one: it is installed, as it is a valid visa for
+/// other packets, but the bind is refused.
+fn visa_request_answered(
+    asm: &Arc<Assembly>,
+    ingress_link_id: NonZero<LinkId>,
+    txn_id: TxnId,
+    opening: bool,
+    decision: VisaDecision,
+) {
+    match decision {
+        VisaDecision::Allowed(visa) => {
+            let visa_id = match visa_mgmt::insert_visa(asm, visa) {
                 Ok(vid) => vid,
 
                 // A malformed visa, or a forward-only visa while forwarding
                 // is off: refuse the bind rather than panic.
                 Err(e) => {
                     error!(target: FLOW_MGMT, "could not install visa: {e}");
-                    return requested_visa_denied(&asm, ingress_link_id, txn_id);
+                    return requested_visa_denied(asm, ingress_link_id, txn_id);
                 }
             };
 
             asm.counters.management[ManagementCounterType::VisaRequestSuccess].increment();
             debug!(target: FLOW_MGMT, "visa request succeeds, visa_id = {visa_id}");
 
-            requested_visa_granted(&asm, ingress_link_id, txn_id, visa_id);
+            let is_reply = asm
+                .visa_table
+                .read()
+                .unwrap()
+                .get(visa_id)
+                .is_some_and(|visa| visa.is_reply());
+            if opening && is_reply {
+                warn!(target: FLOW_MGMT, "visa {visa_id} is only for replies, but the packet opens a TCP connection; refusing the bind");
+                return requested_visa_denied(asm, ingress_link_id, txn_id);
+            }
+
+            requested_visa_granted(asm, ingress_link_id, txn_id, visa_id);
         }
 
-        Ok(zpr::vsapi_types::VisaDecision::Denied(deny_code)) => {
+        VisaDecision::Denied(deny_code) => {
             asm.counters.management[ManagementCounterType::VisaRequestDenied].increment();
             debug!(target: FLOW_MGMT, "visa request denied: {deny_code:?}");
-            requested_visa_denied(&asm, ingress_link_id, txn_id)
-        }
-
-        Err(err) => {
-            asm.counters.management[ManagementCounterType::VisaRequestError].increment();
-            error!(target: FLOW_MGMT, "visa request error: {err}");
-            requested_visa_denied(&asm, ingress_link_id, txn_id)
+            requested_visa_denied(asm, ingress_link_id, txn_id)
         }
     }
 }
@@ -3052,7 +3105,7 @@ mod tests {
             zpr::vsapi_types::DockPepType::TCP(zpr::vsapi_types::TcpUdpPep::new(
                 0,
                 80,
-                zpr::vsapi_types::EndpointT::Any,
+                zpr::vsapi_types::EndpointT::Client,
             )),
             zpr::vsapi_types::KeySet::default(),
             None,
@@ -3713,5 +3766,280 @@ mod tests {
 
         assert!(local_actor_entry(&asm, stream) == Some((ForwardingEntry(actor, 42), OLD_VISA)));
         assert_eq!(hairpin_messages(&mut hairpin_rx), unbind_of(43));
+    }
+
+    // ---- The role of a visa chosen for a new flow (zl-zipline#384) ----
+
+    use zpr::vsapi_types::{DockPepType, EndpointT, TcpUdpPep, Visa};
+
+    /// The transaction ID of the bind requests below.
+    const BIND_TXN: TxnId = 7;
+
+    /// A held reply visa: EXPIRED_CLIENT:53 -> EXPIRED_SERVICE:any.
+    const REPLY_VISA: VisaId = VISA_ID + 300;
+
+    /// The reply visa [REPLY_VISA], or another one like it, for the protocol
+    /// `pep` names, leaving toward [NEXT_HOP].
+    fn replies_from_53(visa_id: VisaId, pep: fn(TcpUdpPep) -> DockPepType) -> Visa {
+        let mut visa = client_visa(visa_id, never_expires());
+        visa.dock_pep.as_mut().unwrap().pep = pep(TcpUdpPep::new(53, 0, EndpointT::Server));
+        visa.fwd_pep = own_visa(visa_id).fwd_pep;
+        visa
+    }
+
+    /// The first packet of a flow EXPIRED_CLIENT:53 ->
+    /// EXPIRED_SERVICE:`dst_port`, over UDP, or over TCP with the given flags.
+    fn packet_from_53(dst_port: u16, tcp_flags: Option<u8>) -> Vec<u8> {
+        let mut pkt = client_syn();
+        pkt[40..42].copy_from_slice(&53u16.to_be_bytes());
+        pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+        match tcp_flags {
+            Some(flags) => pkt[40 + 13] = flags,
+            None => {
+                pkt.truncate(40 + 8);
+                pkt[4..6].copy_from_slice(&8u16.to_be_bytes()); // IPv6 payload length
+                pkt[6] = net_defs::ip_number::UDP;
+                pkt[44..46].copy_from_slice(&8u16.to_be_bytes()); // UDP length
+                pkt[46..48].copy_from_slice(&[0, 0]); // UDP checksum
+            }
+        }
+        pkt
+    }
+
+    /// The five-tuple of the UDP request that [packet_from_53] to `port`
+    /// answers.
+    fn udp_request_from(port: u16) -> FiveTuple {
+        FiveTuple::new(
+            L3Type::Ipv6,
+            IpAddress::new_from_std(&EXPIRED_SERVICE.parse().unwrap()),
+            IpAddress::new_from_std(&EXPIRED_CLIENT.parse().unwrap()),
+            net_defs::ip_number::UDP,
+            port,
+            53,
+        )
+    }
+
+    /// A node with no VS-API session that holds `visa`, whose local actor is
+    /// EXPIRED_CLIENT. Needs a `LocalSet`. Returns the node, its queues, and
+    /// the local actor link.
+    fn node_holding(visa: Visa) -> (Arc<Assembly>, EgressRx, HairpinRx, NonZero<LinkId>) {
+        let (asm, egress_rx, hairpin_rx) = node_with_visa_and_no_vs_session();
+        let (actor, _dock) = asm
+            .peer_table
+            .insert_internal_peer_pair(|_, _| std::future::pending::<()>());
+        let zode_link = insert_up_zode_link(&asm, "next-hop.zpr", next_hop());
+        widen_zdpr_window(&asm, zode_link);
+        widen_zdpr_window(&asm, actor.get());
+        asm.peer_table
+            .get(actor.get())
+            .unwrap()
+            .actor_auth
+            .test_set_addresses(vec![IpAddress::new_from_std(
+                &EXPIRED_CLIENT.parse().unwrap(),
+            )]);
+        visa_mgmt::insert_visa(&asm, visa).unwrap();
+        (asm, egress_rx, hairpin_rx, actor)
+    }
+
+    /// What a bind request of the local actor led to.
+    #[derive(Debug, PartialEq)]
+    enum BindOutcome {
+        /// The bind went on to the next hop under this visa.
+        Uses(VisaId),
+        /// The visa service was asked for a visa.
+        AsksTheVisaService,
+    }
+
+    /// Bind the flow whose first packet is `pkt` for the local actor `actor`,
+    /// under a transaction ID of its own.
+    fn bind(asm: &Arc<Assembly>, actor: NonZero<LinkId>, pkt: &[u8]) -> BindOutcome {
+        let bind_states = |asm: &Assembly| {
+            let peer = asm.peer_table.get(actor.get()).unwrap();
+            peer.node_state.bind_request_state.len()
+        };
+        let txn_id = BIND_TXN + TxnId::try_from(bind_states(asm)).unwrap();
+        bind_actor_address(asm, actor, txn_id, L3Type::Ipv6, pkt);
+
+        let peer = asm.peer_table.get(actor.get()).unwrap();
+        let state = peer.node_state.bind_request_state.get(&txn_id);
+        match &*state.expect("the bind was refused") {
+            BindRequestState::AwaitingNextHopBind { visa_id, .. } => BindOutcome::Uses(*visa_id),
+            BindRequestState::AwaitingVisaResponse(_) => BindOutcome::AsksTheVisaService,
+            BindRequestState::AwaitingVisaPush { .. } => panic!("not a Stream ID Request"),
+        }
+    }
+
+    /// A UDP flow that only a held reply visa fits uses it if the request it
+    /// answers is on record, once. Otherwise the visa service is asked: with
+    /// no request at all, with one from another port, and with one whose
+    /// entry has been used.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_udp_flow_takes_a_reply_visa_only_for_a_recorded_request() {
+        let (asm, _egress_rx, _hairpin_rx, actor) =
+            node_holding(replies_from_53(REPLY_VISA, DockPepType::UDP));
+        let reply = packet_from_53(40000, None);
+
+        assert_eq!(bind(&asm, actor, &reply), BindOutcome::AsksTheVisaService);
+
+        asm.received_udp_requests.record(&udp_request_from(40001));
+        assert_eq!(bind(&asm, actor, &reply), BindOutcome::AsksTheVisaService);
+
+        asm.received_udp_requests.record(&udp_request_from(40000));
+        assert_eq!(bind(&asm, actor, &reply), BindOutcome::Uses(REPLY_VISA));
+        assert_eq!(bind(&asm, actor, &reply), BindOutcome::AsksTheVisaService);
+    }
+
+    /// A lost entry leads to a visa request, never to a refused bind: here
+    /// so many later requests are recorded that the first one's entry is
+    /// overwritten (the chance that it is not is below one in 10^12).
+    #[tokio::test(flavor = "local")]
+    async fn test_an_overwritten_request_entry_asks_the_visa_service() {
+        let (asm, _egress_rx, _hairpin_rx, actor) =
+            node_holding(replies_from_53(REPLY_VISA, DockPepType::UDP));
+        asm.received_udp_requests.record(&udp_request_from(40000));
+        for service_port in 54..64 {
+            for client_port in 0..=u16::MAX {
+                asm.received_udp_requests.record(&FiveTuple {
+                    dst_port: service_port,
+                    ..udp_request_from(client_port)
+                });
+            }
+        }
+
+        assert_eq!(
+            bind(&asm, actor, &packet_from_53(40000, None)),
+            BindOutcome::AsksTheVisaService
+        );
+    }
+
+    /// A UDP flow that a request visa fits uses it with no request on record,
+    /// and leaves the record alone.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_udp_flow_takes_a_request_visa_without_a_recorded_request() {
+        let mut request_visa = replies_from_53(REPLY_VISA + 1, DockPepType::UDP);
+        request_visa.dock_pep.as_mut().unwrap().pep =
+            DockPepType::UDP(TcpUdpPep::new(0, 40000, EndpointT::Client));
+        let (asm, _egress_rx, _hairpin_rx, actor) =
+            node_holding(replies_from_53(REPLY_VISA, DockPepType::UDP));
+        visa_mgmt::insert_visa(&asm, request_visa).unwrap();
+        let request = udp_request_from(40000);
+        let packet = packet_from_53(40000, None);
+
+        assert_eq!(
+            bind(&asm, actor, &packet),
+            BindOutcome::Uses(REPLY_VISA + 1)
+        );
+        asm.received_udp_requests.record(&request);
+        assert_eq!(
+            bind(&asm, actor, &packet),
+            BindOutcome::Uses(REPLY_VISA + 1)
+        );
+        assert!(asm.received_udp_requests.take(&request.reverse()));
+    }
+
+    /// With only a reply visa held, a packet that opens a TCP connection asks
+    /// the visa service, and its answer (SYN and ACK) takes the reply visa.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_tcp_opening_never_takes_a_reply_visa() {
+        let (asm, _egress_rx, _hairpin_rx, actor) =
+            node_holding(replies_from_53(REPLY_VISA, DockPepType::TCP));
+
+        assert_eq!(
+            bind(&asm, actor, &packet_from_53(40000, Some(0x02))),
+            BindOutcome::AsksTheVisaService
+        );
+        assert_eq!(
+            bind(&asm, actor, &packet_from_53(40000, Some(0x12))),
+            BindOutcome::Uses(REPLY_VISA)
+        );
+    }
+
+    /// A visa service that answers the request for an opening packet with a
+    /// reply visa: the visa is installed, since it is a valid one, but the
+    /// bind is refused. A request visa is used, and so is a reply visa for a
+    /// packet that is not opening.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_reply_visa_granted_for_an_opening_refuses_the_bind() {
+        const GRANTED: VisaId = REPLY_VISA + 1;
+        for (opening, endpoint, bound) in [
+            (true, EndpointT::Server, false),
+            (true, EndpointT::Any, false),
+            (true, EndpointT::Client, true),
+            (false, EndpointT::Server, true),
+        ] {
+            let (asm, mut egress_rx, mut hairpin_rx, actor) =
+                node_holding(replies_from_53(REPLY_VISA, DockPepType::TCP));
+            let mut granted = replies_from_53(GRANTED, DockPepType::TCP);
+            granted.dock_pep.as_mut().unwrap().pep =
+                DockPepType::TCP(TcpUdpPep::new(53, 0, endpoint.clone()));
+
+            let decision = VisaDecision::Allowed(granted);
+            visa_request_answered(&asm, actor, BIND_TXN, opening, decision);
+
+            let case = format!("opening={opening} {endpoint:?}");
+            assert!(asm.visa_table.read().unwrap().contains(GRANTED), "{case}");
+            assert_eq!(
+                try_recv_packet(&mut egress_rx).is_some(),
+                bound,
+                "{case}: a Stream ID Request to the next hop"
+            );
+            assert_eq!(
+                hairpin_rx.try_recv().is_ok(),
+                !bound,
+                "{case}: a refusal to the actor"
+            );
+        }
+    }
+
+    /// A UDP reply with no request on record binds under the reply visa the
+    /// visa service grants, also when this Zode holds a visa for the same
+    /// five-tuple, with or without a stream bound under it.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_flow_binds_under_a_reply_visa_granted_for_a_held_five_tuple() {
+        const GRANTED: VisaId = REPLY_VISA + 1;
+        for stream_bound in [false, true] {
+            let (asm, mut egress_rx, mut hairpin_rx, actor) =
+                node_holding(replies_from_53(REPLY_VISA, DockPepType::UDP));
+            let next_hop_link = asm
+                .find_egress_link(IpAddress::new_from_std(&next_hop()))
+                .unwrap();
+            if stream_bound {
+                asm.received_udp_requests.record(&udp_request_from(40001));
+                assert_eq!(
+                    bind(&asm, actor, &packet_from_53(40001, None)),
+                    BindOutcome::Uses(REPLY_VISA)
+                );
+                let txn = outstanding_next_hop_txn(&asm, next_hop_link.get());
+                install_tether(&asm, next_hop_link, &txn, 42).unwrap();
+                try_recv_packet(&mut egress_rx).expect("the Stream ID Request");
+                hairpin_rx.try_recv().expect("the bind response");
+            }
+
+            let granted = replies_from_53(GRANTED, DockPepType::UDP);
+            let decision = VisaDecision::Allowed(granted);
+            visa_request_answered(&asm, actor, BIND_TXN, false, decision);
+
+            // With a stream bound, a second request on this link is its
+            // rebind onto the new visa (J11). Grant them all.
+            let txns: Vec<TxnHandle> = asm
+                .peer_table
+                .get(next_hop_link.get())
+                .unwrap()
+                .node_state
+                .awaiting_next_hop_bind_table
+                .iter()
+                .map(|entry| entry.key().clone())
+                .collect();
+            for (txn, stream) in txns.iter().zip(50..) {
+                install_tether(&asm, next_hop_link, txn, stream).unwrap();
+            }
+            hairpin_rx.try_recv().expect("the bind response");
+            let visa_table = asm.visa_table.read().unwrap();
+            assert_eq!(
+                visa_table.bindings(GRANTED).len(),
+                1 + usize::from(stream_bound)
+            );
+            assert!(visa_table.bindings(REPLY_VISA).is_empty());
+        }
     }
 }
