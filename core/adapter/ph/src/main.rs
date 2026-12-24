@@ -56,6 +56,7 @@ mod peer_table;
 mod pki;
 mod prelude;
 mod queues;
+mod request_record;
 mod sample_ring;
 mod signal_worker;
 mod slot_ids;
@@ -485,6 +486,7 @@ fn main() -> ExitCode {
         peer_table: peer_table::PeerTable::new(),
         zode_check: Default::default(),
         probes: Default::default(),
+        received_udp_requests: Default::default(),
         elt: adapter_tables::EndpointLookupTable::new(),
         dlt: adapter_tables::DockLookupTable::new(),
         mgmt_dispatch_factory: MgmtDispatchFactory::new(md_inq_factory),

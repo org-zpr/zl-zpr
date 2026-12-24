@@ -131,6 +131,10 @@ pub struct Assembly {
     /// VS-API reconnect never resets it.
     pub probes: crate::zbolt::Probes,
 
+    /// The UDP requests this Zode delivered lately, so that it can tell a
+    /// reply from a new request (zl-zipline#384, [crate::request_record]).
+    pub received_udp_requests: crate::request_record::UdpRequestRecord,
+
     // Adapter tables
     pub elt: adapter_tables::EndpointLookupTable,
     pub dlt: adapter_tables::DockLookupTable,
@@ -1399,6 +1403,7 @@ pub mod test {
             peer_table,
             zode_check: Default::default(),
             probes: Default::default(),
+            received_udp_requests: Default::default(),
             elt,
             dlt,
             mgmt_dispatch_factory,
@@ -1766,7 +1771,7 @@ pub mod test {
             };
 
             let matched = asm.update_visa_table_and_withdraw(|visa_table, peer_table| {
-                visa_table.match_traffic(peer_table, &flow, SystemTime::now())
+                visa_table.match_traffic(peer_table, &flow, false, SystemTime::now())
             });
 
             assert_eq!(matched, None);

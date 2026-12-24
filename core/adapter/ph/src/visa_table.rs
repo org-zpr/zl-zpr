@@ -193,6 +193,20 @@ impl Visa {
             .map(|ftuple| tc::Ip5TupleTc::new(ftuple.into(), is_request))
     }
 
+    /// Whether this visa is only for replies, from a server to its client: a
+    /// TCP or UDP visa that is not for requests. An ICMP visa has no role, so
+    /// it is not a reply visa, and neither is a forward-only one, which has no
+    /// flow.
+    pub fn is_reply(&self) -> bool {
+        self.visa.dock_pep.as_ref().is_some_and(|pep| {
+            let has_role = matches!(
+                pep.pep,
+                vsapi_types::DockPepType::TCP(_) | vsapi_types::DockPepType::UDP(_)
+            );
+            has_role && !pep.is_request()
+        })
+    }
+
     /// The visa's previous hop: the ZPR address of the Zode the visa
     /// service put just before this one on the visa's path, or `None` for
     /// an ingress copy (or a path of fewer than two nodes). Read-only, like
@@ -207,9 +221,16 @@ impl Visa {
     /// Whether this visa carries one of the two VS-API flows of the node at
     /// `node_addr` ([vs_api_flow_keys]): its bootstrap and J5a visas.
     pub fn carries_vs_api(&self, node_addr: &IpAddr) -> bool {
+        self.flow_key()
+            .is_some_and(|key| vs_api_flow_keys(node_addr).contains(&key))
+    }
+
+    /// The visa's dock-PEP five-tuple and role as a key (J11). `None` for a
+    /// forward-only visa, which has no flow.
+    fn flow_key(&self) -> Option<FlowKey> {
         self.ftuple
             .as_ref()
-            .is_some_and(|ftuple| vs_api_flow_keys(node_addr).contains(&FlowKey::from(ftuple)))
+            .map(|ftuple| FlowKey::new(ftuple, self.is_reply()))
     }
 
     /// Whether this visa and `other` carry the same A2A session keys (J11):
@@ -265,8 +286,8 @@ pub struct VisaTable {
     table: HashMap<VisaId, Visa>,
     /// Stream bindings by visa ID (F3, zl-zipline#251).
     bindings: HashMap<VisaId, Vec<StreamBinding>>,
-    /// J11: for each dock-PEP five-tuple, the one visa the lookup answers
-    /// for it: the newest, or an older one whose live streams have not all
+    /// J11: for each dock-PEP five-tuple and role ([FlowKey]), as in the
+    /// two maps below, the one visa the lookup answers for it: the newest, or an older one whose live streams have not all
     /// moved yet. It only ever moves to the newest visa, never back, and a
     /// removal never puts another visa here.
     current: HashMap<FlowKey, VisaId>,
@@ -283,21 +304,32 @@ pub struct VisaTable {
     /// skips the scan of the bindings in O(1).
     held_per_flow: HashMap<FlowKey, usize>,
     pub timeout_queue: BinaryHeap<VisaTimeout>,
-    /// The five-tuple lookup, built only from the visas in `current`.
-    lookup_table: FiveTupleLookupTable,
+    /// The five-tuple lookup of the visas in `current` that are not reply
+    /// visas: request visas, and ICMP visas, which have no role.
+    request_lookup: FiveTupleLookupTable,
+    /// The five-tuple lookup of the reply visas in `current`
+    /// ([Visa::is_reply]). Apart from `request_lookup`, because a new flow
+    /// takes a reply visa only if no request visa fits
+    /// ([VisaTable::match_traffic]).
+    reply_lookup: FiveTupleLookupTable,
     /// Tests only: how many times [VisaTable::superseded_bindings] scanned
     /// the bindings, so a test can tell an insert that skipped the scan.
     #[cfg(test)]
     binding_scans: std::sync::atomic::AtomicUsize,
 }
 
-/// A dock-PEP five-tuple as a map key (J11): two visas supersede one
+/// A dock-PEP five-tuple and role as a map key (J11): two visas supersede one
 /// another only if every field is identical. A wildcard port (0) is equal
 /// only to another wildcard, and swapping source and destination gives a
 /// different key, so the two directions of a flow never supersede each
 /// other.
+///
+/// The visa's role is part of the key ([Visa::is_reply]): the adapters at
+/// both ends learn a stream's role when it is bound, and a rebind does not
+/// tell them a new one, so a stream never moves onto a visa of the other role.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct FlowKey {
+    is_reply: bool,
     l3_type: L3Type,
     source_addr: IpAddr,
     dest_addr: IpAddr,
@@ -306,9 +338,11 @@ struct FlowKey {
     dest_port: u16,
 }
 
-impl From<&VsapiFiveTuple> for FlowKey {
-    fn from(ft: &VsapiFiveTuple) -> Self {
+impl FlowKey {
+    /// The key of a visa for the five-tuple `ft` with the role `is_reply`.
+    fn new(ft: &VsapiFiveTuple, is_reply: bool) -> Self {
         Self {
+            is_reply,
             l3_type: ft.l3_type,
             source_addr: ft.source_addr,
             dest_addr: ft.dest_addr,
@@ -332,7 +366,8 @@ impl VisaTable {
             newest: HashMap::new(),
             held_per_flow: HashMap::new(),
             timeout_queue: BinaryHeap::new(),
-            lookup_table: FiveTupleLookupTable::new(),
+            request_lookup: FiveTupleLookupTable::new(),
+            reply_lookup: FiveTupleLookupTable::new(),
             #[cfg(test)]
             binding_scans: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -433,11 +468,11 @@ impl VisaTable {
         };
         // Only a visa with a five-tuple goes in the lookup table: a
         // forward-only visa must never match a new flow.
-        let ftuple = visa.ftuple;
+        let flow = visa.ftuple.zip(visa.flow_key());
         self.table.insert(visa_id, visa);
         self.timeout_queue.push(timeout);
-        let may_supersede = match ftuple {
-            Some(ftuple) => self.supersede_on_insert(visa_id, ftuple),
+        let may_supersede = match flow {
+            Some((ftuple, key)) => self.supersede_on_insert(visa_id, ftuple, key),
             None => false,
         };
 
@@ -445,8 +480,10 @@ impl VisaTable {
     }
 
     /// J11 (zl-zipline#252): the newly inserted visa `new`, whose dock-PEP
-    /// five-tuple is `ftuple`, is the newest for that five-tuple, and
-    /// supersedes every other visa held for it.
+    /// five-tuple is `ftuple` and whose key is `key`, is the newest for that
+    /// five-tuple and role, and supersedes every other visa held for them.
+    /// "Its five-tuple" below, and in the other J11 functions, always means
+    /// the five-tuple and the role ([FlowKey]).
     ///
     /// - No visa answers the lookup for that five-tuple, or the one that
     ///   does has no live binding here: `new` takes over the lookup at once.
@@ -461,8 +498,7 @@ impl VisaTable {
     /// Returns whether `new` may supersede a live stream: whether another
     /// visa with its five-tuple is held. If none is, no scan of the
     /// bindings is needed.
-    fn supersede_on_insert(&mut self, new: VisaId, ftuple: VsapiFiveTuple) -> bool {
-        let key = FlowKey::from(&ftuple);
+    fn supersede_on_insert(&mut self, new: VisaId, ftuple: VsapiFiveTuple, key: FlowKey) -> bool {
         let held = self.held_per_flow.entry(key).or_insert(0);
         let others_held = *held > 0;
         *held += 1;
@@ -472,7 +508,7 @@ impl VisaTable {
         match self.current.get(&key).copied() {
             None => {
                 self.current.insert(key, new);
-                self.lookup_table.insert_visa(new, ftuple);
+                self.lookup_for(key.is_reply).insert_visa(new, ftuple);
             }
             Some(current) if self.bindings(current).is_empty() => {
                 self.current.insert(key, new);
@@ -485,10 +521,10 @@ impl VisaTable {
         others_held
     }
 
-    /// The dock-PEP five-tuple of the visa `visa_id`, as a key, if it is
-    /// held and has one.
+    /// The key of the visa `visa_id` ([Visa::flow_key]), if it is held and
+    /// has one.
     fn flow_key(&self, visa_id: VisaId) -> Option<FlowKey> {
-        self.table.get(&visa_id)?.ftuple.as_ref().map(FlowKey::from)
+        self.table.get(&visa_id)?.flow_key()
     }
 
     /// J11: the newest visa for the five-tuple of the visa `old`, if that
@@ -745,7 +781,16 @@ impl VisaTable {
     }
 
     /// The visa a new flow, whose first packet has `five_tuple`, may be
-    /// bound under, if this Zode holds one.
+    /// bound under, if this Zode holds one. `opening` says whether that
+    /// packet opens a TCP connection
+    /// ([crate::classifier::ClassifierResult::is_opening]).
+    ///
+    /// A request visa (or an ICMP visa) comes first, and a reply visa only if
+    /// none matches. An opening packet never gets a reply visa: the receiving
+    /// Zode would drop it. A reply visa for a UDP packet needs one more check,
+    /// which is the caller's: see `held_visa_for` in [crate::mgmt::node].
+    /// Among visas of one role that match, the lookup answers the one with
+    /// the highest ID.
     ///
     /// Expiry is enforced here, when a flow is matched (zl-zipline#271).
     /// An expired visa the lookup answers is ejected
@@ -771,13 +816,18 @@ impl VisaTable {
         &mut self,
         peer_table: &peer_table::PeerTable,
         five_tuple: &FiveTuple,
+        opening: bool,
         now: SystemTime,
     ) -> (Option<VisaId>, Vec<StreamBinding>) {
         let five_tuple = VsapiFiveTuple::from(*five_tuple);
         let mut withdrawn = Vec::new();
         // Each pass either returns or ejects one visa, so this ends.
         loop {
-            let Some(visa_id) = self.lookup_table.find_match(five_tuple) else {
+            let mut found = self.request_lookup.find_match(five_tuple);
+            if found.is_none() && !opening {
+                found = self.reply_lookup.find_match(five_tuple);
+            }
+            let Some(visa_id) = found else {
                 return (None, withdrawn);
             };
             match self.eject_if_expired(peer_table, visa_id, now) {
@@ -970,24 +1020,40 @@ impl VisaTable {
         withdrawn
     }
 
-    /// Rebuild the five-tuple lookup table from the visas in `current`, the
-    /// one visa per five-tuple that is not superseded (J11).
+    /// The five-tuple lookup that holds the visas of the role `is_reply`.
+    fn lookup_for(&self, is_reply: bool) -> &FiveTupleLookupTable {
+        if is_reply {
+            &self.reply_lookup
+        } else {
+            &self.request_lookup
+        }
+    }
+
+    /// Rebuild both five-tuple lookup tables from the visas in `current`, the
+    /// one visa per five-tuple and role that is not superseded (J11).
     ///
     /// Only visas with a five-tuple are ever there: a forward-only visa has
     /// none and must never match a new flow (zl-zipline#219).
     fn rebuild_lookup_table(&mut self) {
+        self.request_lookup = self.build_lookup(false);
+        self.reply_lookup = self.build_lookup(true);
+    }
+
+    /// A five-tuple lookup table of the visas in `current` with the role
+    /// `is_reply`.
+    fn build_lookup(&self, is_reply: bool) -> FiveTupleLookupTable {
         let five_tuples: HashMap<VisaId, VsapiFiveTuple> = self
             .current
-            .values()
-            .filter_map(|visa_id| {
-                self.table
-                    .get(visa_id)
-                    .and_then(|visa| visa.ftuple)
-                    .map(|ftuple| (*visa_id, ftuple))
+            .iter()
+            .filter(|(key, _)| key.is_reply == is_reply)
+            .filter_map(|(_, visa_id)| {
+                let ftuple = self.table.get(visa_id)?.ftuple?;
+                Some((*visa_id, ftuple))
             })
             .collect();
-        self.lookup_table = FiveTupleLookupTable::new();
-        self.lookup_table.add_hash_to_table(&five_tuples);
+        let lookup = FiveTupleLookupTable::new();
+        lookup.add_hash_to_table(&five_tuples);
+        lookup
     }
 
     /// Remove the visa `visa_id` and its bindings, and the PFT entry of each
@@ -1026,7 +1092,7 @@ impl VisaTable {
     /// letting it ask for a new visa (F6). It no longer counts as held for
     /// its five-tuple. The caller rebuilds the lookup table.
     fn forget_supersede_state(&mut self, visa_id: VisaId, visa: &Visa) {
-        let Some(key) = visa.ftuple.as_ref().map(FlowKey::from) else {
+        let Some(key) = visa.flow_key() else {
             return;
         };
         if self.newest.get(&key) == Some(&visa_id) {
@@ -1067,9 +1133,10 @@ impl VisaTable {
 /// five-tuples of the visas that carry them (its bootstrap and J5a visas):
 /// its requests `node:any -> vs:VSAPI`, then the visa service's replies
 /// `vs:VSAPI -> node:any`. The node's port is the wildcard: it is the
-/// client.
+/// client, so the first visa is a request visa and the second a reply visa.
 fn vs_api_flow_keys(node_addr: &IpAddr) -> [FlowKey; 2] {
-    let flow = |source_addr, source_port, dest_addr, dest_port| FlowKey {
+    let flow = |is_reply, source_addr, source_port, dest_addr, dest_port| FlowKey {
+        is_reply,
         l3_type: L3Type::new_from_addr(&source_addr),
         source_addr,
         dest_addr,
@@ -1078,8 +1145,8 @@ fn vs_api_flow_keys(node_addr: &IpAddr) -> [FlowKey; 2] {
         dest_port,
     };
     [
-        flow(*node_addr, 0, VISA_SERVICE_ADDR, VISA_SERVICE_PORT),
-        flow(VISA_SERVICE_ADDR, VISA_SERVICE_PORT, *node_addr, 0),
+        flow(false, *node_addr, 0, VISA_SERVICE_ADDR, VISA_SERVICE_PORT),
+        flow(true, VISA_SERVICE_ADDR, VISA_SERVICE_PORT, *node_addr, 0),
     ]
 }
 
@@ -1106,8 +1173,9 @@ pub mod tests {
     use zpr_utils::net_defs;
     use zpr_utils::net_defs::ip_number;
 
-    /// A full TCP visa `visa_id` for `source:source_port -> dest:dest_port`
-    /// (0 is the wildcard port), with no forwarding PEP and no previous hop,
+    /// A full TCP request visa `visa_id` for
+    /// `source:source_port -> dest:dest_port` (0 is the wildcard port; see
+    /// [with_role] for a reply visa), with no forwarding PEP and no previous hop,
     /// expiring at `expiration_ms` after the Unix epoch.
     pub(crate) fn make_tcp_visa(
         visa_id: u64,
@@ -1121,7 +1189,7 @@ pub mod tests {
         let tcp_pepargs = vsapi_types::TcpUdpPep {
             source_port,
             dest_port,
-            endpoint: vsapi_types::EndpointT::Any,
+            endpoint: vsapi_types::EndpointT::Client,
         };
         let dur = Duration::from_millis(expiration_ms as u64);
 
@@ -1142,6 +1210,21 @@ pub mod tests {
             cons: None,
             prev_hop: None,
         }
+    }
+
+    /// The TCP or UDP visa `visa` with its role changed to `endpoint`: the
+    /// client's for a request visa, the server's for a reply visa.
+    pub fn with_role(
+        mut visa: vsapi_types::Visa,
+        endpoint: vsapi_types::EndpointT,
+    ) -> vsapi_types::Visa {
+        match &mut visa.dock_pep.as_mut().unwrap().pep {
+            vsapi_types::DockPepType::TCP(pep) | vsapi_types::DockPepType::UDP(pep) => {
+                pep.endpoint = endpoint;
+            }
+            vsapi_types::DockPepType::ICMP(_) => panic!("an ICMP visa has no role"),
+        }
+        visa
     }
 
     /// A visa expiry that will not arrive during a test run.  Deliberately
@@ -1328,6 +1411,7 @@ pub mod tests {
                 .match_traffic(
                     &asm_less_peer_table(),
                     &FiveTuple::default(),
+                    false,
                     SystemTime::now()
                 )
                 .0,
@@ -1338,6 +1422,7 @@ pub mod tests {
                 .match_traffic(
                     &asm_less_peer_table(),
                     &tcp_tuple("fd5a:5052:8::1", "fd5a:5052:8::99", 80),
+                    false,
                     SystemTime::now()
                 )
                 .0,
@@ -1392,7 +1477,7 @@ pub mod tests {
         assert!(!visa_table.table.contains_key(&5001));
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &full_tuple, SystemTime::now())
+                .match_traffic(&asm.peer_table, &full_tuple, false, SystemTime::now())
                 .0,
             Some(4000)
         );
@@ -1402,7 +1487,7 @@ pub mod tests {
         assert!(!visa_table.table.contains_key(&5002));
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &full_tuple, SystemTime::now())
+                .match_traffic(&asm.peer_table, &full_tuple, false, SystemTime::now())
                 .0,
             Some(4000)
         );
@@ -1412,7 +1497,7 @@ pub mod tests {
         assert!(!visa_table.table.contains_key(&5003));
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &full_tuple, SystemTime::now())
+                .match_traffic(&asm.peer_table, &full_tuple, false, SystemTime::now())
                 .0,
             Some(4000)
         );
@@ -1801,13 +1886,13 @@ pub mod tests {
 
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &visa1_tuple, SystemTime::now())
+                .match_traffic(&asm.peer_table, &visa1_tuple, false, SystemTime::now())
                 .0,
             None
         );
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &visa2_tuple, SystemTime::now())
+                .match_traffic(&asm.peer_table, &visa2_tuple, false, SystemTime::now())
                 .0,
             Some(visa2_id)
         );
@@ -1886,7 +1971,12 @@ pub mod tests {
         assert_eq!(visa_table.timeout_queue.len(), 1);
         assert_eq!(
             visa_table
-                .match_traffic(&asm_less_peer_table(), &full_tuple, SystemTime::now())
+                .match_traffic(
+                    &asm_less_peer_table(),
+                    &full_tuple,
+                    false,
+                    SystemTime::now()
+                )
                 .0,
             Some(5200)
         );
@@ -1921,7 +2011,10 @@ pub mod tests {
         let expires_ms = unix_ms(never_expires()) as i64;
         for visa in [
             make_tcp_visa(1500, &node, 0, &vs, VISA_SERVICE_PORT, 100, expires_ms),
-            make_tcp_visa(1501, &vs, VISA_SERVICE_PORT, &node, 0, 100, expires_ms),
+            with_role(
+                make_tcp_visa(1501, &vs, VISA_SERVICE_PORT, &node, 0, 100, expires_ms),
+                vsapi_types::EndpointT::Server,
+            ),
         ] {
             visa_table.insert_visa(visa).unwrap();
         }
@@ -1949,11 +2042,28 @@ pub mod tests {
                 .match_traffic(
                     &asm_less_peer_table(),
                     &vs_api_packet(&addr),
+                    false,
                     SystemTime::now()
                 )
                 .0,
             Some(1500)
         );
+        // The pair still answers both ways: the reset opens the connection
+        // under the first visa, and the replies come under the second.
+        let request = vs_api_packet(&addr);
+        for (five_tuple, opening, expected) in [
+            (request, true, Some(1500)),
+            (request.reverse(), false, Some(1501)),
+            (request.reverse(), true, None),
+        ] {
+            let matched = visa_table.match_traffic(
+                &asm_less_peer_table(),
+                &five_tuple,
+                opening,
+                SystemTime::now(),
+            );
+            assert_eq!(matched.0, expected, "{five_tuple:?} opening={opening}");
+        }
     }
 
     /// A visa whose expiry chrono cannot represent (a visa service bug, or
@@ -2132,6 +2242,7 @@ pub mod tests {
                 .match_traffic(
                     &asm_less_peer_table(),
                     &client_to_service(),
+                    false,
                     SystemTime::now()
                 )
                 .0,
@@ -2152,8 +2263,12 @@ pub mod tests {
         let (asm, link_a, _link_b, tether) = bound_visa(expired);
 
         let mut visa_table = asm.visa_table.write().unwrap();
-        let (matched, withdrawn) =
-            visa_table.match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now());
+        let (matched, withdrawn) = visa_table.match_traffic(
+            &asm.peer_table,
+            &client_to_service(),
+            false,
+            SystemTime::now(),
+        );
         assert_eq!(matched, None);
         assert!(
             ingresses(withdrawn) == vec![ForwardingEntry(link_a, tether)],
@@ -2172,7 +2287,12 @@ pub mod tests {
         assert!(superseded.is_empty(), "nothing is left to supersede");
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
+                .match_traffic(
+                    &asm.peer_table,
+                    &client_to_service(),
+                    false,
+                    SystemTime::now()
+                )
                 .0,
             Some(fresh)
         );
@@ -2317,7 +2437,7 @@ pub mod tests {
             dock_pep.pep = vsapi_types::DockPepType::UDP(vsapi_types::TcpUdpPep {
                 source_port: 0,
                 dest_port: 80,
-                endpoint: vsapi_types::EndpointT::Any,
+                endpoint: vsapi_types::EndpointT::Client,
             });
         }
         let not_identical = [
@@ -2440,7 +2560,12 @@ pub mod tests {
         // Before the commit: everything still on the old visa.
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
+                .match_traffic(
+                    &asm.peer_table,
+                    &client_to_service(),
+                    false,
+                    SystemTime::now()
+                )
                 .0,
             Some(7100)
         );
@@ -2463,7 +2588,12 @@ pub mod tests {
         };
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
+                .match_traffic(
+                    &asm.peer_table,
+                    &client_to_service(),
+                    false,
+                    SystemTime::now()
+                )
                 .0,
             Some(7101)
         );
@@ -2491,7 +2621,12 @@ pub mod tests {
         assert!(pft_entry(&asm, link_a, tether) == Some((ForwardingEntry(link_b, 43), 7101)));
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
+                .match_traffic(
+                    &asm.peer_table,
+                    &client_to_service(),
+                    false,
+                    SystemTime::now()
+                )
                 .0,
             Some(7101)
         );
@@ -2516,6 +2651,7 @@ pub mod tests {
                 .match_traffic(
                     &asm_less_peer_table(),
                     &client_to_service(),
+                    false,
                     SystemTime::now()
                 )
                 .0,
@@ -2536,6 +2672,7 @@ pub mod tests {
                 .match_traffic(
                     &asm_less_peer_table(),
                     &client_to_service(),
+                    false,
                     SystemTime::now()
                 )
                 .0,
@@ -2605,7 +2742,12 @@ pub mod tests {
             assert!(pft_entry(&asm, link_a, tether) == Some((ForwardingEntry(link_b, 42), 7300)));
             assert_eq!(
                 visa_table
-                    .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
+                    .match_traffic(
+                        &asm.peer_table,
+                        &client_to_service(),
+                        false,
+                        SystemTime::now()
+                    )
                     .0,
                 Some(7300)
             );
@@ -2678,7 +2820,12 @@ pub mod tests {
 
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
+                .match_traffic(
+                    &asm.peer_table,
+                    &client_to_service(),
+                    false,
+                    SystemTime::now()
+                )
                 .0,
             None
         );
@@ -2695,7 +2842,12 @@ pub mod tests {
         );
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
+                .match_traffic(
+                    &asm.peer_table,
+                    &client_to_service(),
+                    false,
+                    SystemTime::now()
+                )
                 .0,
             Some(7401)
         );
@@ -2773,7 +2925,12 @@ pub mod tests {
 
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
+                .match_traffic(
+                    &asm.peer_table,
+                    &client_to_service(),
+                    false,
+                    SystemTime::now()
+                )
                 .0,
             Some(7502)
         );
@@ -2871,7 +3028,12 @@ pub mod tests {
         );
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
+                .match_traffic(
+                    &asm.peer_table,
+                    &client_to_service(),
+                    false,
+                    SystemTime::now()
+                )
                 .0,
             None
         );
@@ -2929,6 +3091,7 @@ pub mod tests {
                 .match_traffic(
                     &asm_less_peer_table(),
                     &client_to_service(),
+                    false,
                     SystemTime::now()
                 )
                 .0,
@@ -3063,7 +3226,12 @@ pub mod tests {
         assert!(pft_entry(&asm, link_a, tether).is_none());
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
+                .match_traffic(
+                    &asm.peer_table,
+                    &client_to_service(),
+                    false,
+                    SystemTime::now()
+                )
                 .0,
             None,
             "the lookup no longer answers it"
@@ -3160,7 +3328,12 @@ pub mod tests {
         assert!(pft_entry(&asm, link_a, tether) == Some((ForwardingEntry(link_b, 43), 7821)));
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
+                .match_traffic(
+                    &asm.peer_table,
+                    &client_to_service(),
+                    false,
+                    SystemTime::now()
+                )
                 .0,
             Some(7821)
         );
@@ -3204,8 +3377,12 @@ pub mod tests {
         let (asm, link_a, _link_b, tether) = bound_visa(expired);
         let mut visa_table = asm.visa_table.write().unwrap();
 
-        let (matched, _withdrawn) =
-            visa_table.match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now());
+        let (matched, _withdrawn) = visa_table.match_traffic(
+            &asm.peer_table,
+            &client_to_service(),
+            false,
+            SystemTime::now(),
+        );
 
         assert_eq!(matched, None);
         assert_quarantined(&asm, link_a, tether);
@@ -3299,9 +3476,272 @@ pub mod tests {
             dst_port: 80,
         };
         let matched = visa_table
-            .match_traffic(&asm.peer_table, &traffic, SystemTime::now())
+            .match_traffic(&asm.peer_table, &traffic, false, SystemTime::now())
             .0;
         assert!(matched.is_some());
         assert_eq!(matched.unwrap(), 1000);
+    }
+
+    // ---- The role of a visa chosen for a new flow (zl-zipline#384) ----
+
+    use vsapi_types::EndpointT;
+
+    /// [tcp_visa] as a reply visa.
+    fn tcp_reply_visa(
+        visa_id: VisaId,
+        src: &str,
+        src_port: u16,
+        dst: &str,
+        dst_port: u16,
+    ) -> vsapi_types::Visa {
+        with_role(
+            tcp_visa(visa_id, src, src_port, dst, dst_port),
+            EndpointT::Server,
+        )
+    }
+
+    /// The flow CLIENT:80 -> SERVICE:22 over TCP. Both [requests_to_22] and
+    /// [replies_from_80] admit it.
+    fn from_80_to_22() -> FiveTuple {
+        FiveTuple {
+            src_port: 80,
+            ..tcp_tuple(CLIENT, SERVICE, 22)
+        }
+    }
+
+    /// A request visa CLIENT:any -> SERVICE:22.
+    fn requests_to_22(visa_id: VisaId) -> vsapi_types::Visa {
+        tcp_visa(visa_id, CLIENT, 0, SERVICE, 22)
+    }
+
+    /// A reply visa CLIENT:80 -> SERVICE:any.
+    fn replies_from_80(visa_id: VisaId) -> vsapi_types::Visa {
+        tcp_reply_visa(visa_id, CLIENT, 80, SERVICE, 0)
+    }
+
+    /// The visa `visa_table` answers for a new flow, on a Zode with no peers.
+    fn matched(
+        visa_table: &mut VisaTable,
+        five_tuple: &FiveTuple,
+        opening: bool,
+    ) -> Option<VisaId> {
+        visa_table
+            .match_traffic(
+                &asm_less_peer_table(),
+                five_tuple,
+                opening,
+                SystemTime::now(),
+            )
+            .0
+    }
+
+    /// When a request visa and a reply visa both match, the request visa
+    /// wins, whichever came first and whichever has the higher ID, also after
+    /// a rebuild of the lookup.
+    #[test]
+    fn test_a_request_visa_wins_over_a_reply_visa() {
+        for visas in [
+            [requests_to_22(8000), replies_from_80(8001)],
+            [replies_from_80(8001), requests_to_22(8000)],
+            [requests_to_22(8001), replies_from_80(8000)],
+            [replies_from_80(8000), requests_to_22(8001)],
+        ] {
+            let request = visas
+                .iter()
+                .find(|visa| visa.dock_pep.as_ref().unwrap().is_request())
+                .unwrap()
+                .issuer_id;
+            let mut visa_table = VisaTable::new();
+            for visa in visas {
+                visa_table.insert_visa(visa).unwrap();
+            }
+            for opening in [true, false] {
+                assert_eq!(
+                    matched(&mut visa_table, &from_80_to_22(), opening),
+                    Some(request)
+                );
+            }
+            visa_table.rebuild_lookup_table();
+            for opening in [true, false] {
+                assert_eq!(
+                    matched(&mut visa_table, &from_80_to_22(), opening),
+                    Some(request)
+                );
+            }
+        }
+    }
+
+    /// With only a reply visa held, a packet that opens a TCP connection
+    /// finds nothing, and any other packet of the flow finds it. A visa with
+    /// no role counts as a reply visa.
+    #[test]
+    fn test_an_opening_packet_never_finds_a_reply_visa() {
+        for endpoint in [EndpointT::Server, EndpointT::Any] {
+            let mut visa_table = VisaTable::new();
+            visa_table
+                .insert_visa(with_role(replies_from_80(8010), endpoint))
+                .unwrap();
+
+            assert_eq!(matched(&mut visa_table, &from_80_to_22(), true), None);
+            assert_eq!(
+                matched(&mut visa_table, &from_80_to_22(), false),
+                Some(8010)
+            );
+        }
+    }
+
+    /// An expired request visa is ejected by the match, which then finds the
+    /// live reply visa, unless the packet opens a connection.
+    #[test]
+    fn test_an_expired_request_visa_gives_way_to_a_reply_visa() {
+        for (opening, expected) in [(false, Some(8021)), (true, None)] {
+            let mut visa_table = VisaTable::new();
+            let mut expired = requests_to_22(8020);
+            expired.expires = ALREADY_EXPIRED;
+            visa_table.insert_visa(expired).unwrap();
+            visa_table.insert_visa(replies_from_80(8021)).unwrap();
+
+            assert_eq!(
+                matched(&mut visa_table, &from_80_to_22(), opening),
+                expected
+            );
+            assert!(!visa_table.contains(8020), "ejected");
+            assert!(visa_table.contains(8021));
+        }
+    }
+
+    /// ICMP visas have no role and are looked up with the requests: one is
+    /// never a reply visa.
+    #[test]
+    fn test_an_icmp_visa_is_not_a_reply_visa() {
+        let mut visa = tcp_visa(8030, CLIENT, 0, SERVICE, 0);
+        visa.dock_pep.as_mut().unwrap().pep =
+            vsapi_types::DockPepType::ICMP(vsapi_types::IcmpPep::new(128, 0));
+        let mut visa_table = VisaTable::new();
+        visa_table.insert_visa(visa).unwrap();
+        assert!(!visa_table.get(8030).unwrap().is_reply());
+
+        let echo_request = FiveTuple {
+            l4_protocol: ip_number::IPV6_ICMP,
+            src_port: 128,
+            ..tcp_tuple(CLIENT, SERVICE, 0)
+        };
+        assert_eq!(matched(&mut visa_table, &echo_request, false), Some(8030));
+    }
+
+    /// Two visas of the same role that both match a flow, one with an exact
+    /// port and one with a wildcard: the one with the higher ID, which the
+    /// visa service issued later, is chosen, in every insert order and after
+    /// a rebuild.
+    #[test]
+    fn test_overlapping_visas_of_one_role_are_chosen_by_id() {
+        let exact = |id| tcp_visa(id, CLIENT, 20345, SERVICE, 80);
+        let wildcard = |id| tcp_visa(id, CLIENT, 0, SERVICE, 80);
+        for visas in [
+            [exact(8040), wildcard(8041)],
+            [wildcard(8041), exact(8040)],
+            [exact(8041), wildcard(8040)],
+            [wildcard(8040), exact(8041)],
+        ] {
+            let mut visa_table = VisaTable::new();
+            for visa in visas {
+                visa_table.insert_visa(visa).unwrap();
+            }
+            for _ in 0..8 {
+                assert_eq!(
+                    matched(&mut visa_table, &client_to_service(), true),
+                    Some(8041)
+                );
+                visa_table.rebuild_lookup_table();
+            }
+        }
+    }
+
+    /// Two visas with the same exact five-tuple but different roles never
+    /// supersede one another, in either insert order: each keeps its own
+    /// streams and its own place in the lookup, and removing one leaves the
+    /// other.
+    #[test]
+    fn test_visas_of_different_roles_never_supersede_one_another() {
+        let request = || tcp_visa(8050, CLIENT, 20345, SERVICE, 80);
+        let reply = || tcp_reply_visa(8051, CLIENT, 20345, SERVICE, 80);
+        for (first, second) in [(request(), reply()), (reply(), request())] {
+            for removed in [8050, 8051] {
+                let (first_id, second_id) = (first.issuer_id, second.issuer_id);
+                let mut visa_table = VisaTable::new();
+                visa_table.insert_visa(first.clone()).unwrap();
+                visa_table
+                    .bind(first_id, binding_on(1, 10), SystemTime::now())
+                    .unwrap();
+
+                let (_, superseded) = visa_table.insert_superseding(second.clone()).unwrap();
+
+                assert!(superseded.is_empty(), "no stream changes role");
+                assert!(visa_table.superseded_bindings(second_id).is_empty());
+                assert_eq!(visa_table.successor_of(first_id), None);
+                assert_eq!(visa_table.successor_of(second_id), None);
+                assert!(visa_table.is_current(first_id) && visa_table.is_current(second_id));
+                let successor = visa_table
+                    .bind(second_id, binding_on(1, 11), SystemTime::now())
+                    .unwrap();
+                assert_eq!(successor, None);
+                assert_eq!(visa_table.bindings(first_id), &[binding_on(1, 10)]);
+                assert_eq!(
+                    matched(&mut visa_table, &client_to_service(), true),
+                    Some(8050)
+                );
+
+                visa_table.revoke(&asm_less_peer_table(), removed).unwrap();
+                let (opening, not_opening) = match removed {
+                    8050 => (None, Some(8051)),
+                    _ => (Some(8050), Some(8050)),
+                };
+                assert_eq!(
+                    matched(&mut visa_table, &client_to_service(), true),
+                    opening
+                );
+                assert_eq!(
+                    matched(&mut visa_table, &client_to_service(), false),
+                    not_opening
+                );
+            }
+        }
+    }
+
+    /// J11 is the same for both roles: a newer visa with the same five-tuple
+    /// and role supersedes a bound one, the lookup moves only on the commit,
+    /// and the commit moves the stream.
+    #[tokio::test] // tokio: create_dummy_peer_state spawns a dummy task
+    async fn test_a_visa_supersedes_one_of_its_own_role() {
+        for endpoint in [EndpointT::Client, EndpointT::Server] {
+            let visa = |id| with_role(tcp_visa(id, CLIENT, 0, SERVICE, 80), endpoint.clone());
+            let (asm, link_a, link_b, tether) = bound_visa(visa(8060));
+            let ingress = ForwardingEntry(link_a, tether);
+            let mut visa_table = asm.visa_table.write().unwrap();
+
+            let (_, superseded) = visa_table.insert_superseding(visa(8061)).unwrap();
+            assert!(superseded == vec![(8060, ingress.clone())]);
+            assert_eq!(visa_table.successor_of(8060), Some(8061));
+            assert_eq!(
+                matched(&mut visa_table, &client_to_service(), false),
+                Some(8060)
+            );
+
+            visa_table
+                .commit_supersede(
+                    &asm.peer_table,
+                    8060,
+                    8061,
+                    ingress,
+                    ForwardingEntry(link_b, 43),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            assert_eq!(
+                matched(&mut visa_table, &client_to_service(), false),
+                Some(8061)
+            );
+            assert!(pft_entry(&asm, link_a, tether) == Some((ForwardingEntry(link_b, 43), 8061)));
+        }
     }
 }

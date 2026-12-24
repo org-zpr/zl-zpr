@@ -706,6 +706,13 @@ impl FastpathWorker {
             return self.drop_and_count(pkt, reason);
         }
 
+        // Every check has passed. Record a UDP request before it is delivered,
+        // so that the bind of its reply finds it (zl-zipline#384). Keep this
+        // last: a dropped packet must never be recorded.
+        if is_request && five_tuple.l4_protocol == net_defs::ip_number::UDP {
+            self.asm.received_udp_requests.record(&five_tuple);
+        }
+
         // queue decapsulated packet for send to actor
         self.actor_input_q.push(pkt);
     }
@@ -2783,6 +2790,61 @@ mod test {
             classifier::classify(&mut flow, body).unwrap();
             let tc = crate::tc::Ip5TupleTc::new(flow, false);
             assert_eq!(receive(&asm, tc, body), Ok(()), "{desc}");
+        }
+    }
+
+    /// A UDP packet delivered on a request stream is recorded
+    /// ([crate::request_record]) under its exact reply, with the client's
+    /// real port even where the stream's classifier has a wildcard. Nothing
+    /// else is: not a TCP packet, not a dropped one, and not one delivered on
+    /// a reply stream.
+    #[tokio::test(flavor = "local")]
+    async fn test_actor_input_records_only_delivered_udp_requests() {
+        use crate::adapter_tables::test::insert_active;
+        use crate::defs::FiveTuple;
+        use crate::tc::Ip5TupleTc;
+        let txn_mgr = Arc::new(crate::mgmt::txn_mgr::TxnMgr::new());
+
+        for l3_type in [L3Type::Ipv4, L3Type::Ipv6] {
+            let request = service_to_client(l3_type, net_defs::ip_number::UDP).reverse();
+            let any_client_port = FiveTuple {
+                src_port: 0,
+                ..request
+            };
+            let other_client_port = FiveTuple {
+                src_port: CLIENT_PORT + 1,
+                ..request
+            };
+            let packet = packet_of_flow(&request, 0);
+            let asm = role_test_assembly();
+            let recorded = |flow: &FiveTuple| asm.received_udp_requests.take(&flow.reverse());
+
+            for admitted in [any_client_port, request] {
+                let tc = Ip5TupleTc::new(admitted, true);
+                assert_eq!(receive(&asm, tc, &packet), Ok(()));
+                assert!(recorded(&request), "on {admitted}");
+            }
+
+            let wrong_port = Ip5TupleTc::new(other_client_port, true);
+            let dropped = Err(vec![FastpathCounterType::MicvFailure]);
+            assert_eq!(receive(&asm, wrong_port, &packet), dropped);
+            assert!(!recorded(&request) && !recorded(&other_client_port));
+
+            let tcp = service_to_client(l3_type, net_defs::ip_number::TCP).reverse();
+            let tcp_packet = packet_of_flow(&tcp, tcp_flags::SYN);
+            let tc = Ip5TupleTc::new(tcp, true);
+            assert_eq!(receive(&asm, tc, &tcp_packet), Ok(()));
+            assert!(!recorded(&tcp));
+
+            // The same packet on a reply stream: refused, then delivered
+            // once this host has a request stream for the reverse flow.
+            let on_reply_stream = || receive(&asm, Ip5TupleTc::new(request, false), &packet);
+            let refused = Err(vec![FastpathCounterType::ReplyStreamUdpUnrequested]);
+            assert_eq!(on_reply_stream(), refused);
+            assert!(!recorded(&request));
+            insert_active(&asm.elt, &txn_mgr, request.reverse(), true, 1);
+            assert_eq!(on_reply_stream(), Ok(()));
+            assert!(!recorded(&request));
         }
     }
 
