@@ -854,12 +854,12 @@ do not apply to them.
   expires, at most 24 hours.
 - A server that keeps sending UDP to a client that has gone silent is no longer
   heard once the client's request visa ends, until the client sends again.
-- A sending Zode keeps the stream it first bound for an exact five-tuple. If
-  that is a reply stream, a later request with the same addresses and ports in
-  the same direction goes out on it. A TCP opening is then dropped until the
-  reply stream ends. A UDP request (NTP from port 123 to port 123, for example)
-  is dropped only once the peer's own request stream has ended, until the reply
-  stream ends too.
+- UDP only: a sending Zode keeps the stream it first bound for an exact
+  five-tuple. If that is a reply stream, a later request with the same addresses
+  and ports in the same direction (NTP from port 123 to port 123, for example)
+  goes out on it. The request is dropped once the peer's own request stream has
+  ended, until the reply stream ends too. The flow is also bound as a reply if
+  the peer's earlier request was delivered but never answered.
 
 A service that opens a connection to its client, or sends it UDP that it did not
 ask for, needs a rule of its own ([ZPL.md](ZPL.md), "`allow` — permissions").

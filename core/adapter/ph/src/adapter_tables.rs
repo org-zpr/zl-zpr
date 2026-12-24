@@ -214,6 +214,30 @@ impl EndpointLookupTable {
         Ok(entry)
     }
 
+    /// Remove the entry for `five_tuple` if it is a stream bound under a visa
+    /// for replies, and return whether it was. A pending entry and one bound
+    /// for requests stay. The check and the removal are one atomic step, so
+    /// this never removes an entry that another worker or the management
+    /// plane has just put in place of the reply entry.
+    ///
+    /// Do not call it while holding an entry of this table: that can
+    /// deadlock ([DashMap::remove_if]).
+    ///
+    /// The stream itself stays bound, unused, until its visa ends.
+    // ponytail: a refused opening that alternates with replies on one
+    // five-tuple leaves one unused stream per round, until the reply visa
+    // ends. A link's stream table holds about a million, and only a program
+    // on this host can do it. If that matters: keep the reply entry beside
+    // the pending one, and restore it when the bind is refused.
+    pub fn remove_active_reply(&self, five_tuple: &FiveTuple) -> bool {
+        self.table
+            .remove_if(
+                five_tuple,
+                |_, entry| matches!(entry, EltEntry::Active(pep) if !pep.is_request),
+            )
+            .is_some()
+    }
+
     /// Remove the Active entry whose tether id matches `tether_id`, if any,
     /// returning its five-tuple. Used when a peer withdraws a stream id
     /// (`StreamIdWithdrawal`): the withdrawn id is the tether id we send

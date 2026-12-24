@@ -23,7 +23,9 @@
 #   6. zc uses a TCP service on zb from its own service's port, while it
 #      holds a visa for its replies to zb from that port;
 #   7. zb and zc both serve NTP: zb queries zc from a random port, then zc
-#      queries zb from port 123.
+#      queries zb from port 123;
+#   8. a connection between a service port of zc's and one of zb's, first
+#      opened by zb and then, with the same two ports, by zc.
 #
 # Delivery is judged where the packets should arrive: a watcher on each
 # receiver's tun0 lists what the Zode passes up to its host. A "not
@@ -54,6 +56,7 @@ ZC_UDP=7001          # zc's UDP service, for zb
 ZB_TCP=7100          # zb's TCP service, for zc (case 6)
 ZB_TCP_CONTROL=7101  # zb's services for zc that only the control probes use
 ZB_UDP_CONTROL=7102
+ZB_TCP_REUSED=7103   # zb's TCP service, for zc, that only case 8 uses
 NTP=123              # on zb and zc, each for the other
 # Served on zb, and named by no rule: one for each run of cases 1 and 2,
 # since a flow that was tried before is not a new flow.
@@ -180,7 +183,8 @@ wait_log_after 45 zc.log "$TOPOLOGY" 0 "zc joins" || RESULT=1
 for HOST in relay zb zc; do
   probe "$HOST" watch > "$HOST-tun.log" &
 done
-probe zb serve "tcp:$ZB_TCP" "tcp:$ZB_TCP_CONTROL" "udp:$ZB_UDP_CONTROL" "udp:$NTP" \
+probe zb serve "tcp:$ZB_TCP" "tcp:$ZB_TCP_REUSED" "tcp:$ZB_TCP_CONTROL" \
+  "udp:$ZB_UDP_CONTROL" "udp:$NTP" \
   "${ZB_TCP_UNNAMED[@]/#/tcp:}" "${ZB_UDP_UNNAMED[@]/#/udp:}" > zb-serve.log &
 probe zc serve "tcp:$ZC_TCP" "udp:$ZC_UDP" "udp:$NTP" > zc-serve.log &
 for HOST in relay zb zc; do
@@ -207,7 +211,7 @@ for ROUND in 1 2 3; do
   assert_answered "4: zc's UDP service answers the port that asked, round $ROUND" \
     zb udp "$ZC_ZPR_ADDR" "$ZC_UDP" || RESULT=1
 done
-# Case 5's connection is idle while cases 1, 2, 3, 6 and 7 run.
+# Case 5's connection is idle while cases 1, 2, 3, 6, 7 and 8 run.
 probe zb idle "$ZC_ZPR_ADDR" "$ZC_TCP" "$IDLE_SECONDS" &
 IDLE_PID=$!
 
@@ -235,6 +239,15 @@ assert_answered "7: zc answers zb's query from a random port" \
 assert_reply_visa udp "$NTP" "7" || RESULT=1
 assert_answered "7: zb answers zc's query from port $NTP" \
   zc udp "$ZB_ZPR_ADDR" "$NTP" "$NTP" || RESULT=1
+
+# zc never asked for a visa for this port of zb's, so it answers zb under the
+# visa for its replies, and that is the stream its own SYN then finds.
+echo "== 8. zb and zc open connections to each other with the same two ports"
+assert_reply_visa tcp "$ZC_TCP" "8" || RESULT=1
+assert_answered "8: zc's TCP service answers zb's service port" \
+  zb tcp "$ZC_ZPR_ADDR" "$ZC_TCP" "$ZB_TCP_REUSED" || RESULT=1
+assert_answered "8: zb's TCP service answers zc's service port, on the ports of the last connection" \
+  zc tcp "$ZB_ZPR_ADDR" "$ZB_TCP_REUSED" "$ZC_TCP" || RESULT=1
 
 echo "== 5. The server sends first on the idle connection"
 if wait "$IDLE_PID"; then

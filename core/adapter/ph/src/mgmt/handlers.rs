@@ -844,8 +844,10 @@ pub async fn handle_stream_id_withdrawal(asm: &Arc<Assembly>, pkt: Packet) -> Ha
                         asm.formatted_link_id(ingress_link_id.get())
                     );
                 }
+                // Normal if a TCP opening ended the entry earlier
+                // (EndpointLookupTable::remove_active_reply).
                 None => {
-                    warn!(
+                    debug!(
                         target: FLOW_MGMT,
                         "{}: stream id withdrawal for {stream_id} matched no ELT entry",
                         asm.formatted_link_id(ingress_link_id.get())

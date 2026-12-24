@@ -1260,6 +1260,19 @@ ingress Zode therefore chooses in a fixed order (`held_visa_for`):
 An expired match is ejected and the choice is made again, as above. Among
 matching visas of one role, the one with the highest ID wins.
 
+- **An opening on a bound five-tuple.** The sending table (ELT) keeps a flow's
+  stream until that stream is withdrawn, long after its TCP connection has
+  closed. If a packet that opens a TCP connection meets a reply stream there,
+  the Zode removes that table entry and treats the packet as a new flow, in the
+  order above (`remove_active_reply`). An entry bound for requests is used, and
+  one still waiting for its bind is kept.
+  - *The old stream* stays bound, unused, until its reply visa ends. Its
+    withdrawal then finds no table entry, or leaves the new one alone, because
+    the new stream has another ID.
+  - *If the new bind is refused*, no table entry is left. The next packet that
+    is not an opening binds again under the reply visa, which the Zode still
+    holds, so a refused opening does not end the replies on its five-tuple. They
+    are dropped only while the opening's bind is pending.
 - **The record of received UDP requests.** UDP has no flag that tells a reply
   from a new request. So the Zode notes each UDP packet it delivers on a request
   stream, just before delivery, under the exact five-tuple of the reply. Choosing
