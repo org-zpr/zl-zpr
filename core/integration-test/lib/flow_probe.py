@@ -41,10 +41,11 @@ import threading
 import time
 
 WAIT_SECONDS = 6
-MESSAGE = b"hello"
+# A message ends with a newline: TCP may deliver it in pieces.
+MESSAGE = b"hello\n"
 REPLY = b"reply:"
 PUSH = b"push:"
-PUSHED = b"pushed"
+PUSHED = b"pushed\n"
 
 # TCP flag bits, and the packet type AF_PACKET gives a packet the host sends.
 TCP_SYN, TCP_ACK = 0x02, 0x10
@@ -64,15 +65,14 @@ def open_socket(kind, port=0):
 def serve_connection(conn):
     """Answer the messages of one TCP connection until it closes."""
     try:
-        while data := conn.recv(2048):
-            conn.sendall(REPLY + data)
-            if data.startswith(PUSH):
-                time.sleep(int(data[len(PUSH):]))
-                conn.sendall(PUSHED)
+        with conn, conn.makefile("rb") as messages:
+            for message in messages:
+                conn.sendall(REPLY + message)
+                if message.startswith(PUSH):
+                    time.sleep(int(message[len(PUSH):]))
+                    conn.sendall(PUSHED)
     except OSError:
         pass  # The client reset the connection, as every client here does.
-    finally:
-        conn.close()
 
 
 def serve_tcp(sock):
@@ -151,7 +151,7 @@ def query_tcp(dst, port, src_port=0):
     """True if a new connection to dst:port answers a message."""
     sock = connect_tcp(dst, port, src_port)
     sock.sendall(MESSAGE)
-    return sock.recv(2048) == REPLY + MESSAGE
+    return sock.makefile("rb").readline() == REPLY + MESSAGE
 
 
 def query_udp(dst, port, src_port=0):
@@ -190,12 +190,13 @@ def send_syns(dst, port, src_port):
 def query_idle(dst, port, seconds):
     """True if data the server sends after an idle time arrives."""
     sock = connect_tcp(dst, port)
-    request = PUSH + b"%d" % seconds
+    answers = sock.makefile("rb")
+    request = PUSH + b"%d\n" % seconds
     sock.sendall(request)
-    if sock.recv(2048) != REPLY + request:
+    if answers.readline() != REPLY + request:
         return False
     sock.settimeout(seconds + WAIT_SECONDS)
-    return sock.recv(2048) == PUSHED
+    return answers.readline() == PUSHED
 
 
 def main():

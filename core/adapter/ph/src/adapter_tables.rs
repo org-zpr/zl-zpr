@@ -249,12 +249,31 @@ impl EndpointLookupTable {
     pub fn remove_by_tether_id(&self, tether_id: StreamId) -> Option<FiveTuple> {
         // Find the key first and drop the iterator before removing:
         // removing while holding a DashMap ref deadlocks.
-        let five_tuple = self.table.iter().find_map(|entry| match entry.value() {
+        let five_tuple = self.find_by_tether_id(tether_id)?;
+        self.remove_active_tether(&five_tuple, tether_id)
+            .then_some(five_tuple)
+    }
+
+    /// The five-tuple of the Active entry whose tether id is `tether_id`.
+    fn find_by_tether_id(&self, tether_id: StreamId) -> Option<FiveTuple> {
+        self.table.iter().find_map(|entry| match entry.value() {
             EltEntry::Active(pep) if pep.tether_id == tether_id => Some(*entry.key()),
             _ => None,
-        })?;
+        })
+    }
 
-        self.remove(&five_tuple).ok().map(|_| five_tuple)
+    /// Remove the entry for `five_tuple` if it is Active with the tether id
+    /// `tether_id`, and return whether it was. The check and the removal are
+    /// one atomic step: since [Self::find_by_tether_id] returned the
+    /// five-tuple, a TCP opening may have put a new entry in place of the old
+    /// one ([Self::remove_active_reply]), and that entry must stay.
+    fn remove_active_tether(&self, five_tuple: &FiveTuple, tether_id: StreamId) -> bool {
+        self.table
+            .remove_if(
+                five_tuple,
+                |_, entry| matches!(entry, EltEntry::Active(pep) if pep.tether_id == tether_id),
+            )
+            .is_some()
     }
 }
 
@@ -485,6 +504,34 @@ pub mod test {
 
         assert_eq!(elt.remove_by_tether_id(10), None);
         assert!(elt.get(&ft).is_some(), "pending entry must survive");
+    }
+
+    /// A withdrawal finds the entry and then removes it. If a TCP opening
+    /// replaces the entry between the two steps, the new entry stays, both
+    /// while its bind is pending and once it is active.
+    #[test]
+    fn test_withdrawal_keeps_an_entry_that_replaced_the_withdrawn_one() {
+        let elt = EndpointLookupTable::new();
+        let txn_mgr = Arc::new(TxnMgr::new());
+        let ft = five_tuple(1000);
+        insert_active(&elt, &txn_mgr, ft, false, 10);
+        assert_eq!(elt.find_by_tether_id(10), Some(ft));
+
+        // The opening ends the reply entry and starts a new bind.
+        assert!(elt.remove_active_reply(&ft));
+        let txn = txn_mgr.try_open().unwrap();
+        elt.insert_pending(ft, new_heap_packet(), &txn).unwrap();
+        assert!(!elt.remove_active_tether(&ft, 10));
+        assert_eq!(elt.lookup_pending(&txn).unwrap(), ft);
+
+        // The bind completes with another tether id.
+        let pep = EltPep::new(CompressionMode::default(), true, 11, None);
+        elt.set_active(&ft, pep).unwrap();
+        assert!(!elt.remove_active_tether(&ft, 10));
+        assert!(elt.has_active_request(&ft));
+
+        // The entry's own withdrawal still removes it.
+        assert_eq!(elt.remove_by_tether_id(11), Some(ft));
     }
 
     /// A removal must hide only its own entry, and an insert after it must
