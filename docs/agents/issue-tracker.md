@@ -59,8 +59,10 @@ Used by `/wayfinder`.
   (`research`, `prototype`, `grilling` or `task`).
 - **Labels**: the `wayfinder:*` labels do not exist until first use. Ask the
   operator before creating them.
-- **Frontier**: the map's open, unassigned children with no open blocker; first
-  in map order wins.
+- **Frontier**: the map's open, unassigned children with no open blocker and
+  board Status `Ready`; first in map order wins. A child that is not on the
+  board, or has no Status, is not eligible. Read the Status with
+  `gh issue view <n> --repo $R --json projectItems`.
 - **Claim**: `gh issue edit <n> --repo $R --add-assignee @me`, the session's
   first write.
 - **Resolve**: comment the answer, ask the operator to close the ticket, then
