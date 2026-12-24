@@ -1,0 +1,88 @@
+src/actor.rs: #[verifier::external_body] pub(crate) fn fingerprint(&self) -> (text: String)
+src/actor.rs: #[verifier::external_body] pub(crate) fn unstamped_attributes(&self) -> (claims: Vec<Attribute>)
+src/attribute.rs: #[verifier::external_body] pub(crate) fn stamp(key: &str, value: &str) -> (attr: Attribute)
+src/eval.rs: #[verifier::external_body] fn address_claim() -> (attr: Attribute)
+src/eval.rs: #[verifier::external_body] fn cn_claim() -> (attr: Attribute)
+src/eval.rs: #[verifier::external_body] fn color_ctx() -> (ctx: EvalContext)
+src/eval.rs: #[verifier::external_body] fn connected(role: &str, web: bool) -> (actor: Actor)
+src/eval.rs: #[verifier::external_body] fn empty_policy() -> (ctx: EvalContext)
+src/eval.rs: #[verifier::external_body] fn host(color: Color, expired: bool) -> (actor: Actor)
+src/eval.rs: #[verifier::external_body] fn no_authenticated_claims() -> EvalError {
+src/eval.rs: #[verifier::external_body] fn node_policy(pinned: bool) -> (ctx: EvalContext)
+src/eval.rs: #[verifier::external_body] fn request(number: u8, from: u16, to: u16) -> (request: PacketDesc)
+src/eval_log.rs: #[verifier::external_body] pub(crate) fn address_scrubbed(count: usize) {
+src/eval_log.rs: #[verifier::external_body] pub(crate) fn claim_dropped(error: &AttributeError) {
+src/eval_log.rs: #[verifier::external_body] pub(crate) fn condition_lapsed(key: &str) {
+src/eval_log.rs: #[verifier::external_body] pub(crate) fn condition_not_met(party: &str, cond: &AttrExp) {
+src/eval_log.rs: #[verifier::external_body] pub(crate) fn condition_without_value(key: &str, op: &str) {
+src/eval_log.rs: #[verifier::external_body] pub(crate) fn join_policies_matched(count: usize) {
+src/eval_log.rs: #[verifier::external_body] pub(crate) fn rule_hit(idx: usize, direction: Direction, signal: &Option<Signal>) {
+src/eval_log.rs: #[verifier::external_body] pub(crate) fn rules_matched(count: usize) {
+src/eval_log.rs: #[verifier::external_body] pub(crate) fn service_not_provided(idx: usize, dir: &str, service_id: &str) {
+src/eval_log.rs: #[verifier::external_body] pub(crate) fn services_provided(services: &HashSet<String>) {
+src/eval_log.rs: #[verifier::external_body] pub(crate) fn trying_rule(idx: usize, rule: &CPolicy) {
+src/joinpolicy.rs: #[verifier::external_body] pub(crate) fn expressions(&self) -> (exps: &[AttrExp])
+src/joinpolicy.rs: #[verifier::external_body] pub(crate) fn granted(&self) -> (services: &[String])
+src/joinpolicy.rs: #[verifier::external_body] pub(crate) fn makes_node(&self) -> (node: bool)
+src/policy.rs: #[verifier::external_body] pub(crate) fn join_policies(&self) -> (joins: &[JPolicy])
+src/policy.rs: broadcast use vstd::std_specs::hash::group_hash_axioms;
+src/policy.rs: broadcast use vstd::std_specs::hash::group_hash_axioms;
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExActor(Actor);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExAttribute(Attribute);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExAttributeError(AttributeError);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExEvalError(EvalError);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExJPolicy(JPolicy);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExPacketDesc(PacketDesc);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExPolicy(Policy);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExRoute(Route);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExRoutePredicate(RoutePredicate);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExRouteResidualEvaluator(RouteResidualEvaluator);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExSystemTime(SystemTime);
+src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExAttrExp(AttrExp);
+src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExAttrOp(AttrOp);
+src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExCPolicy(CPolicy);
+src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExDirection(Direction);
+src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExFinalDeny(FinalDeny);
+src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExHit(Hit);
+src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExPartialEvalResult(PartialEvalResult);
+src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExScope(Scope);
+src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExScopeFlag(ScopeFlag);
+src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExSignal(Signal);
+src/verus_specs.rs: pub assume_specification<'a>[ Actor::get_attribute ](actor: &'a Actor, key: &str) -> (attr: Option<&'a Attribute>)
+src/verus_specs.rs: pub assume_specification<'a>[ Policy::lookup_identity_keys ](policy: &'a Policy) -> (keys: Vec<&'a str>)
+src/verus_specs.rs: pub assume_specification[ <Attribute as Clone>::clone ](attr: &Attribute) -> (copy: Attribute)
+src/verus_specs.rs: pub assume_specification[ Actor::add_attribute ](actor: &mut Actor, attr: Attribute) -> (result: Result<(), AttributeError>)
+src/verus_specs.rs: pub assume_specification[ Actor::add_identity_key ](actor: &mut Actor, order: usize, key: &str) -> (result: Result<(), AttributeError>)
+src/verus_specs.rs: pub assume_specification[ Actor::new ]() -> (actor: Actor)
+src/verus_specs.rs: pub assume_specification[ Actor::set_services ](actor: &mut Actor, services: HashSet<String>)
+src/verus_specs.rs: pub assume_specification[ Attribute::get_key ](attr: &Attribute) -> (key: &str)
+src/verus_specs.rs: pub assume_specification[ Attribute::get_value ](attr: &Attribute) -> (values: &[String])
+src/verus_specs.rs: pub assume_specification[ Attribute::is_expired_at ](attr: &Attribute, now: SystemTime) -> (expired: bool)
+src/verus_specs.rs: pub assume_specification[ PacketDesc::dest_port ](request: &PacketDesc) -> (port: u16)
+src/verus_specs.rs: pub assume_specification[ PacketDesc::protocol ](request: &PacketDesc) -> (number: u8)
+src/verus_specs.rs: pub assume_specification[ PacketDesc::source_port ](request: &PacketDesc) -> (port: u16)
+src/verus_specs.rs: pub assume_specification[ Policy::com_policies ](policy: &Policy) -> (rules: &[CPolicy])
+src/verus_specs.rs: pub assume_specification[ Policy::get_vinst ](policy: &Policy) -> (vinst: u64)
+src/verus_specs.rs: pub assume_specification[ Policy::vouches_for ](policy: &Policy, attr: &Attribute) -> (vouched: bool)
+src/verus_specs.rs: pub assume_specification[ SystemTime::now ]() -> (now: SystemTime)
+src/verus_specs.rs: pub uninterp spec fn attr_expires(attr: Attribute) -> int;
+src/verus_specs.rs: pub uninterp spec fn attr_key(attr: Attribute) -> Seq<char>;
+src/verus_specs.rs: pub uninterp spec fn attr_source(attr: Attribute) -> Seq<char>;
+src/verus_specs.rs: pub uninterp spec fn attr_values(attr: Attribute) -> Seq<String>;
+src/verus_specs.rs: pub uninterp spec fn attrs(actor: Actor) -> Map<Seq<char>, Attribute>;
+src/verus_specs.rs: pub uninterp spec fn clock_read(now: int) -> bool;
+src/verus_specs.rs: pub uninterp spec fn dest_port(request: PacketDesc) -> u16;
+src/verus_specs.rs: pub uninterp spec fn fingerprint_text(actor: Map<Seq<char>, Attribute>) -> Seq<char>;
+src/verus_specs.rs: pub uninterp spec fn identity_keys(actor: Actor) -> Seq<Seq<char>>;
+src/verus_specs.rs: pub uninterp spec fn instant(time: SystemTime) -> int;
+src/verus_specs.rs: pub uninterp spec fn is_address_text(text: Seq<char>) -> bool;
+src/verus_specs.rs: pub uninterp spec fn join_conds(join: JPolicy) -> Seq<AttrExp>;
+src/verus_specs.rs: pub uninterp spec fn join_grants(join: JPolicy) -> Seq<String>;
+src/verus_specs.rs: pub uninterp spec fn join_makes_node(join: JPolicy) -> bool;
+src/verus_specs.rs: pub uninterp spec fn policy_identity_keys(policy: Policy) -> Seq<Seq<char>>;
+src/verus_specs.rs: pub uninterp spec fn policy_joins(policy: Policy) -> Seq<JPolicy>;
+src/verus_specs.rs: pub uninterp spec fn policy_rules(policy: Policy) -> Seq<CPolicy>;
+src/verus_specs.rs: pub uninterp spec fn policy_vinst(policy: Policy) -> u64;
+src/verus_specs.rs: pub uninterp spec fn protocol(request: PacketDesc) -> u8;
+src/verus_specs.rs: pub uninterp spec fn source_port(request: PacketDesc) -> u16;
+src/verus_specs.rs: pub uninterp spec fn vouched_sources(policy: Policy) -> Set<Seq<char>>;

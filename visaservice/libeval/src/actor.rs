@@ -1,13 +1,17 @@
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
 use std::time::SystemTime;
 use thiserror::Error;
 
 use crate::attribute::key;
 use crate::attribute::{Attribute, NEVER_EXPIRES, ROLE_ADAPTER, ROLE_NODE};
+#[cfg(verus_only)]
+use crate::verus_specs::*;
+use vstd::prelude::*;
 
+// TRUSTED: the error's text only; no proof depends on it.
 #[derive(Debug, Error)]
 pub enum AttributeError {
     #[error("attribute error: {0}")]
@@ -46,6 +50,7 @@ pub struct Actor {
 
 /// Hand written because [HashMap] is not [Hash]. Attributes are hashed in key
 /// order so the result does not depend on insertion or map iteration order.
+// TRUSTED: the proven code hashes an actor only in `fingerprint`, whose contract is trusted.
 impl Hash for Actor {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let mut attrs: Vec<&Attribute> = self.attrs.values().collect();
@@ -201,10 +206,6 @@ impl Actor {
         self.single(key::SERVICES).is_some_and(|s| !s.is_empty())
     }
 
-    pub fn is_node(&self) -> bool {
-        self.single(key::ROLE) == Some(ROLE_NODE)
-    }
-
     /// Role as recorded in the [key::ROLE] attribute. Unknown if there is none.
     pub fn get_role(&self) -> Role {
         match self.single(key::ROLE) {
@@ -220,12 +221,6 @@ impl Actor {
 
     pub fn get_zpr_addr(&self) -> Option<&IpAddr> {
         self.zpr_addr.as_ref()
-    }
-
-    pub fn provides(&self, service_id: &str) -> bool {
-        self.attrs
-            .get(key::SERVICES)
-            .is_some_and(|a| a.value_has(service_id))
     }
 
     /// Replace the set of services this actor provides ([key::SERVICES]). The set
@@ -252,27 +247,109 @@ impl Actor {
             .into_iter()
             .flat_map(|attr| attr.get_value().iter().map(|s| s.as_str()))
     }
+}
 
-    pub(crate) fn has_attribute_named(&self, key: &str) -> bool {
-        self.attrs.contains_key(key)
+verus! {
+
+impl Actor {
+    /// True if the actor's role is node.
+    pub fn is_node(&self) -> (node: bool)
+        ensures node == is_node_actor(attrs(*self)),
+    {
+        proof {
+            // An attribute without values has no role text.
+            reveal_strlit("node");
+            assert(ROLE_NODE@.len() == 4);
+        }
+        match self.get_attribute(key::ROLE) {
+            Some(role) => {
+                let values = role.get_value();
+                !values.is_empty() && values[0].as_str() == ROLE_NODE
+            }
+            None => false,
+        }
     }
 
-    pub(crate) fn has_attribute_value(&self, key: &str, value: &str) -> bool {
-        self.attrs
-            .get(key)
-            .is_some_and(|a| a.is_single_value(value))
+    /// The attributes that are not the result of an earlier policy decision: all but
+    /// [key::POLICY_STAMPED]. Only these may take part in matching join policies again.
+    // TRUSTED: filters the values of the actor's hash map, each stored under its own key;
+    // test_unstamped_attributes in this file checks it.
+    #[verifier::external_body]
+    pub(crate) fn unstamped_attributes(&self) -> (claims: Vec<Attribute>)
+        ensures claims@.to_set() == unstamped(attrs(*self)).values(),
+    {
+        self.attrs_iter()
+            .filter(|attr| !key::POLICY_STAMPED.contains(&attr.get_key()))
+            .cloned()
+            .collect()
+    }
+
+    /// A text that identifies the actor by all it holds, for one with no identity attribute.
+    // TRUSTED: hashes every attribute, in key order; test_fingerprint_contract in this file checks that the text depends
+    // on them alone, and differs when one does. The hash also takes in the identity keys and the cached address, which
+    // are both empty for the only actors it is asked for.
+    #[verifier::external_body]
+    pub(crate) fn fingerprint(&self) -> (text: String)
+        requires
+            // The actor has nothing that identifies it.
+            identity_keys(*self).len() == 0,
+            !attrs(*self).contains_key(key::ZPR_ADDR@),
+        ensures text@ == fingerprint_text(attrs(*self)),
+    {
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        format!("hash:{:x}", hasher.finish())
+    }
+
+    /// True if the actor provides the service, that is, if [key::SERVICES] lists it.
+    pub fn provides(&self, service_id: &str) -> (provided: bool)
+        ensures provided == hosts(attrs(*self), service_id@),
+    {
+        match self.get_attribute(key::SERVICES) {
+            Some(services) => services.value_has(service_id),
+            None => false,
+        }
+    }
+
+    /// TRUE if the actor holds the attribute, whatever its value.
+    pub(crate) fn has_attribute_named(&self, key: &str) -> (held: bool)
+        ensures held == attrs(*self).contains_key(key@),
+    {
+        self.get_attribute(key).is_some()
+    }
+
+    /// TRUE if the attribute has exactly this one value.
+    pub(crate) fn has_attribute_value(&self, key: &str, value: &str) -> (held: bool)
+        ensures held == holds_only(attrs(*self), key@, value@),
+    {
+        match self.get_attribute(key) {
+            Some(attr) => attr.is_single_value(value),
+            None => false,
+        }
     }
 
     /// TRUE if all attribute values are present.
-    pub(crate) fn has_attribute_values(&self, key: &str, values: &[String]) -> bool {
-        self.attrs.get(key).is_some_and(|a| a.value_has_all(values))
+    pub(crate) fn has_attribute_values(&self, key: &str, values: &[String]) -> (held: bool)
+        ensures held == holds_all(attrs(*self), key@, values@),
+    {
+        match self.get_attribute(key) {
+            Some(attr) => attr.value_has_all(values),
+            None => false,
+        }
     }
 
     /// TRUE if any attribute value from `values` is present.
-    pub(crate) fn has_any_attribute_values(&self, key: &str, values: &[String]) -> bool {
-        self.attrs.get(key).is_some_and(|a| a.value_has_any(values))
+    pub(crate) fn has_any_attribute_values(&self, key: &str, values: &[String]) -> (held: bool)
+        ensures held == holds_any(attrs(*self), key@, values@),
+    {
+        match self.get_attribute(key) {
+            Some(attr) => attr.value_has_any(values),
+            None => false,
+        }
     }
 }
+
+} // verus!
 
 #[cfg(test)]
 mod tests {
@@ -913,5 +990,121 @@ mod tests {
 
         b.add_attribute(attr("attr.b", "3")).unwrap();
         assert_ne!(a, b);
+    }
+
+    // The next four check what the proofs take on trust about this file (verus_specs.rs).
+
+    #[test]
+    fn test_add_attribute_contract() {
+        let attr = |key: &str, value: &str| Attribute::builder(key).value(value);
+        let mut actor = Actor::new();
+        assert_eq!(
+            (
+                actor.attrs_iter().count(),
+                actor.identity_keys_iter().count()
+            ),
+            (0, 0)
+        );
+        actor.add_attribute(attr("a", "1")).unwrap();
+        actor.add_attribute(attr(key::ZPR_ADDR, "fd5a::1")).unwrap();
+        actor.add_attribute(attr(key::ROLE, ROLE_NODE)).unwrap();
+        actor.add_identity_key(usize::MAX, "a").unwrap();
+        let before = actor.clone();
+        // Refused values leave the actor as it was.
+        assert!(
+            actor
+                .add_attribute(attr(key::ZPR_ADDR, "nonsense"))
+                .is_err()
+        );
+        assert!(actor.add_attribute(attr(key::ROLE, "king")).is_err());
+        let no_value = Attribute::builder(key::ROLE).values(Vec::<String>::new());
+        assert!(actor.add_attribute(no_value).is_err());
+        assert_eq!(actor, before);
+        // An accepted one replaces its key and nothing else.
+        let new = attr("a", "2");
+        actor.add_attribute(new.clone()).unwrap();
+        assert_eq!(actor.get_attribute("a"), Some(&new));
+        for key in [key::ZPR_ADDR, key::ROLE] {
+            assert_eq!(actor.get_attribute(key), before.get_attribute(key));
+        }
+        assert_eq!(actor.attrs_iter().count(), 3);
+        assert!(actor.identity_keys_iter().eq(before.identity_keys_iter()));
+    }
+
+    #[test]
+    fn test_set_services_contract() {
+        let mut actor = Actor::new();
+        actor
+            .add_attribute(Attribute::builder("a").value("1"))
+            .unwrap();
+        actor.add_identity_key(usize::MAX, "a").unwrap();
+        let before = actor.clone();
+        for wanted in [vec!["web", "ssh"], vec!["dns"]] {
+            actor.set_services(wanted.iter().map(|s| s.to_string()).collect());
+            let held: HashSet<&str> = actor.services_iter().collect();
+            assert_eq!(held, wanted.into_iter().collect());
+            assert_eq!(actor.get_attribute("a"), before.get_attribute("a"));
+            assert!(actor.identity_keys_iter().eq(before.identity_keys_iter()));
+        }
+        actor.set_services(HashSet::new());
+        assert_eq!(actor, before);
+    }
+
+    #[test]
+    fn test_add_identity_key_contract() {
+        let mut actor = Actor::new();
+        for key in ["a", "b"] {
+            assert!(actor.add_identity_key(usize::MAX, key).is_err());
+            actor
+                .add_attribute(Attribute::builder(key).value("1"))
+                .unwrap();
+            actor.add_identity_key(usize::MAX, key).unwrap();
+        }
+        assert!(actor.identity_keys_iter().eq(["a", "b"]));
+        assert_eq!(actor.attrs_iter().count(), 2);
+    }
+
+    #[test]
+    fn test_fingerprint_contract() {
+        let hash_of = |claims: &[(&str, &str)]| {
+            let mut actor = Actor::new();
+            for (key, value) in claims {
+                let attr = Attribute::builder(*key)
+                    .expires(SystemTime::UNIX_EPOCH)
+                    .value(*value);
+                actor.add_attribute(attr).unwrap();
+            }
+            actor.fingerprint()
+        };
+        let red = hash_of(&[("a", "red"), ("b", "1")]);
+        assert_eq!(red, hash_of(&[("b", "1"), ("a", "red")]));
+        for other in [
+            hash_of(&[]),
+            hash_of(&[("a", "red")]),
+            hash_of(&[("a", "blue"), ("b", "1")]),
+            hash_of(&[("c", "red"), ("b", "1")]),
+        ] {
+            assert_ne!(red, other);
+        }
+    }
+
+    #[test]
+    fn test_unstamped_attributes() {
+        let mut actor = Actor::new();
+        for key in ["a", key::ZPR_ADDR, key::CN, key::ACTOR_HASH] {
+            actor
+                .add_attribute(Attribute::builder(key).value("fd5a::1"))
+                .unwrap();
+        }
+        let mut kept: Vec<Attribute> = actor.attrs_iter().cloned().collect();
+        for key in key::POLICY_STAMPED {
+            actor
+                .add_attribute(Attribute::builder(key).value(ROLE_NODE))
+                .unwrap();
+        }
+        let mut got = actor.unstamped_attributes();
+        kept.sort_by(|a, b| a.get_key().cmp(b.get_key()));
+        got.sort_by(|a, b| a.get_key().cmp(b.get_key()));
+        assert_eq!(got, kept);
     }
 }

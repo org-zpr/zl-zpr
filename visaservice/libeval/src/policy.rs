@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Error as IoError;
 use std::net::IpAddr;
+use std::time::SystemTime;
 
 use bytes::{Buf, Bytes};
 use openssl::pkey::{PKey, Public};
@@ -10,7 +11,12 @@ use crate::attribute::{Attribute, SOURCE_ZPR, key};
 use crate::compolicy::CPolicy;
 use crate::joinpolicy::{JFlag, JPolicy};
 use crate::logging::targets::EVAL;
+#[cfg(verus_only)]
+use crate::verus_specs::*;
 use tracing::warn;
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::std_specs::hash::hash_set_inv;
 
 use zpr::policy::v1 as policy_capnp;
 use zpr::policy_types::{
@@ -20,6 +26,13 @@ use zpr::policy_types::{
 /// The default and the minimum.
 pub const DEFAULT_LINK_COST: u32 = 1;
 
+// TRUSTED(core::fmt::Display): only builds or prints an error; no proof depends on it.
+// TRUSTED(core::convert::From<IoError>): only builds or prints an error; no proof depends on it.
+// TRUSTED(core::convert::From<capnp::Error>): only builds or prints an error; no proof depends on it.
+// TRUSTED(core::convert::From<capnp::NotInSchema>): only builds or prints an error; no proof depends on it.
+// TRUSTED(core::convert::From<std::str::Utf8Error>): only builds or prints an error; no proof depends on it.
+// TRUSTED(core::convert::From<openssl::error::ErrorStack>): only builds or prints an error; no proof depends on it.
+// TRUSTED(core::convert::From<PolicyTypeError>): only builds or prints an error; no proof depends on it.
 #[derive(Debug, Error)]
 pub enum PolicyError {
     #[error("i/o error: {0}")]
@@ -209,57 +222,6 @@ impl Policy {
     /// The vinst (version instance) is incremented each time the policy is changed.
     pub fn get_vinst(&self) -> u64 {
         self.vinst
-    }
-
-    /// Return all join policies that match the given attributes.
-    pub fn match_join_policies(&self, attrs: &[Attribute]) -> Vec<&JPolicy> {
-        let mut matched_policies: Vec<&JPolicy> = Vec::new();
-
-        for jp in &self.join_policies {
-            if jp.matches(attrs, |attr| self.vouches_for(attr)) {
-                matched_policies.push(jp);
-            }
-        }
-        matched_policies
-    }
-
-    /// The services granted to an actor with the given attributes: the union of the
-    /// services of every join policy they match. Connect stamps this into
-    /// [key::SERVICES], and an attribute refresh recomputes it, so what an actor
-    /// provides follows its attributes (zipline#181). An expired attribute matches
-    /// no join policy (see [JPolicy::matches]), so it grants nothing.
-    pub fn join_services(&self, attrs: &[Attribute]) -> HashSet<String> {
-        self.match_join_policies(attrs)
-            .into_iter()
-            .filter_map(|jp| jp.services.as_ref())
-            .flatten()
-            .cloned()
-            .collect()
-    }
-
-    /// The services to restamp onto an already-connected actor whose role is fixed
-    /// (`is_node`), when its attributes change: what connect would grant an actor of
-    /// that role, so a refresh can never contradict the role connect assigned.
-    ///
-    /// - An adapter skips join policies flagged [JFlag::IsNode]. Matching one would have
-    ///   made it a node at connect, and a refresh cannot change the role, so a
-    ///   node-only service must not reach an actor that stays an adapter.
-    /// - A node gets the union of everything it matches, as at connect, but only while
-    ///   it still matches a node join policy. Without one it no longer qualifies as a
-    ///   node at all (`approve_connected` rejects it), so it gets nothing: fail-closed.
-    pub fn join_services_for_role(&self, attrs: &[Attribute], is_node: bool) -> HashSet<String> {
-        let matching = self.match_join_policies(attrs);
-        let is_node_policy = |jp: &&JPolicy| jp.flags.contains(JFlag::IsNode);
-        if is_node && !matching.iter().any(is_node_policy) {
-            return HashSet::new();
-        }
-        matching
-            .into_iter()
-            .filter(|jp| is_node || !is_node_policy(jp))
-            .filter_map(|jp| jp.services.as_ref())
-            .flatten()
-            .cloned()
-            .collect()
     }
 
     /// Test-only: append a join policy directly, bypassing the compiled policy
@@ -477,6 +439,164 @@ impl Policy {
         Err(PolicyError::LinkNotFound(format!("{node_a} <-> {node_b}")))
     }
 }
+
+verus! {
+
+impl Policy {
+    /// The join policies, in policy order.
+    // TRUSTED: returns the `join_policies` field.
+    #[verifier::external_body]
+    pub(crate) fn join_policies(&self) -> (joins: &[JPolicy])
+        ensures joins@ == policy_joins(*self),
+    {
+        &self.join_policies
+    }
+
+    /// Return all join policies that match the given attributes at time `now`, in policy order.
+    pub(crate) fn match_join_policies(&self, attrs: &[Attribute], now: SystemTime) -> (matching: Vec<&JPolicy>)
+        ensures derefs(matching@) == joins_matched(
+            policy_joins(*self), attrs@.to_set(), vouched_sources(*self), instant(now),
+        ),
+    {
+        let joins = self.join_policies();
+        let mut matching: Vec<&JPolicy> = Vec::new();
+        proof { assert(derefs(matching@) =~= joins_matched(joins@.take(0), attrs@.to_set(), vouched_sources(*self), instant(now))) by { reveal(Seq::filter); } }
+        for i in 0..joins.len()
+            invariant
+                joins@ == policy_joins(*self),
+                // The matches among the join policies looked at so far.
+                derefs(matching@) == joins_matched(
+                    joins@.take(i as int), attrs@.to_set(), vouched_sources(*self), instant(now),
+                ),
+        {
+            proof { lemma_joins_matched_step(joins@, i as int, attrs@.to_set(), vouched_sources(*self), instant(now)); }
+            let ghost before = matching@;
+            if joins[i].matches_at(attrs, self, now) {
+                matching.push(&joins[i]);
+                proof { assert(derefs(matching@) =~= derefs(before).push(joins@[i as int])); }
+            }
+        }
+        proof { assert(joins@.take(joins@.len() as int) =~= joins@); }
+        matching
+    }
+
+    /// The services to restamp onto an already-connected actor whose role is fixed
+    /// (`is_node`), when its attributes change: what connect would grant an actor of
+    /// that role, so a refresh can never contradict the role connect assigned.
+    ///
+    /// - An adapter skips join policies flagged as making a node. Matching one would have
+    ///   made it a node at connect, and a refresh cannot change the role, so a
+    ///   node-only service must not reach an actor that stays an adapter.
+    /// - A node gets the union of everything it matches, as at connect, but only while
+    ///   it still matches a node join policy. Without one it no longer qualifies as a
+    ///   node at all (`approve_connected` rejects it), so it gets nothing: fail-closed.
+    pub fn join_services_for_role(&self, attrs: &[Attribute], is_node: bool) -> (services: HashSet<String>)
+        ensures
+            // A node gets the services of all it matches, if that still makes it a node. An adapter gets those of the matching policies that don't make a node.
+            exists|now: int| #[trigger] clock_read(now) && {
+                let matched = joins_matched(policy_joins(*self), attrs@.to_set(), vouched_sources(*self), now);
+                if is_node {
+                    if some_makes_node(matched) { grants_exactly(services@, matched) } else { services@ == Set::<String>::empty() }
+                } else {
+                    grants_exactly(services@, matched.filter(|jp: JPolicy| !join_makes_node(jp)))
+                }
+            },
+    {
+        let matching = self.match_join_policies(attrs, SystemTime::now());
+        if is_node {
+            return if any_makes_node(matching.as_slice()) { granted_services(matching.as_slice()) } else { HashSet::new() };
+        }
+        let ghost keep = |jp: JPolicy| !join_makes_node(jp);
+        let mut adapter: Vec<&JPolicy> = Vec::new();
+        proof { assert(derefs(adapter@) =~= derefs(matching@).take(0).filter(keep)) by { reveal(Seq::filter); } }
+        for i in 0..matching.len()
+            invariant
+                keep == (|jp: JPolicy| !join_makes_node(jp)),
+                // The policies looked at so far that don't make a node.
+                derefs(adapter@) == derefs(matching@).take(i as int).filter(keep),
+        {
+            proof { lemma_filter_step(derefs(matching@), i as int, keep); }
+            let ghost before = adapter@;
+            if !matching[i].makes_node() {
+                adapter.push(matching[i]);
+                proof { assert(derefs(adapter@) =~= derefs(before).push(*matching@[i as int])); }
+            }
+        }
+        proof { assert(derefs(matching@).take(matching@.len() as int) =~= derefs(matching@)); }
+        granted_services(adapter.as_slice())
+    }
+}
+
+/// True if any of the join policies makes the actors that match it nodes.
+pub(crate) fn any_makes_node(joins: &[&JPolicy]) -> (node: bool)
+    ensures node == some_makes_node(derefs(joins@)),
+{
+    for i in 0..joins.len()
+        invariant
+            // None of the policies looked at so far makes a node.
+            forall|j: int| 0 <= j < i ==> !join_makes_node(#[trigger] derefs(joins@)[j]),
+    {
+        if joins[i].makes_node() {
+            proof { assert(join_makes_node(derefs(joins@)[i as int])); }
+            return true;
+        }
+    }
+    false
+}
+
+/// The union of the services the join policies grant.
+pub(crate) fn granted_services(joins: &[&JPolicy]) -> (services: HashSet<String>)
+    ensures grants_exactly(services@, derefs(joins@)),
+{
+    broadcast use vstd::std_specs::hash::group_hash_axioms;
+    let mut services: HashSet<String> = HashSet::new();
+    for i in 0..joins.len()
+        invariant
+            hash_set_inv(&services),
+            // The services of the policies looked at so far.
+            forall|text: Seq<char>| #[trigger] set_has_text(services@, text)
+                == some_grants(derefs(joins@).take(i as int), text),
+    {
+        let granted = joins[i].granted();
+        let ghost before = services@;
+        for k in 0..granted.len()
+            invariant
+                hash_set_inv(&services),
+                // And those of this policy looked at so far.
+                forall|text: Seq<char>| #[trigger] set_has_text(services@, text)
+                    == (set_has_text(before, text) || has_text(granted@.take(k as int), text)),
+        {
+            let ghost earlier = services@;
+            services.insert(granted[k].clone());
+            proof {
+                broadcast use vstd::std_specs::hash::group_hash_axioms;
+                let service = granted@[k as int];
+                assert forall|text: Seq<char>| #[trigger] set_has_text(services@, text)
+                    == (set_has_text(before, text) || has_text(granted@.take(k + 1), text)) by {
+                    assert(granted@.take(k + 1) =~= granted@.take(k as int).push(service));
+                    lemma_push_has_text(granted@.take(k as int), service, text);
+                    lemma_insert_has_text(earlier, services@, service, text);
+                    assert(set_has_text(earlier, text)
+                        == (set_has_text(before, text) || has_text(granted@.take(k as int), text)));
+                }
+            }
+        }
+        proof {
+            assert(granted@.take(granted@.len() as int) =~= granted@);
+            let (sofar, join) = (derefs(joins@).take(i as int), derefs(joins@)[i as int]);
+            assert(derefs(joins@).take(i + 1) =~= sofar.push(join));
+            assert forall|text: Seq<char>| #[trigger] set_has_text(services@, text)
+                == some_grants(derefs(joins@).take(i + 1), text) by {
+                lemma_push_grants(sofar, join, text);
+                assert(set_has_text(before, text) == some_grants(sofar, text));
+            }
+        }
+    }
+    proof { assert(derefs(joins@).take(joins@.len() as int) =~= derefs(joins@)); }
+    services
+}
+
+} // verus!
 
 /// Build the node ZPR address -> CN index behind [Policy::node_cn_for_addr].
 ///

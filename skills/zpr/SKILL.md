@@ -195,7 +195,7 @@ its base and push it. Then make the task branch from the target branch. Target b
 **Finishing a task**, in this order:
 
 1. The task branch passes the CI checks locally (`cargo fmt --all --check`, `cargo build
-   --workspace --locked`, `make test`). If the task touches a "Gate escalation" path, the netns tier
+   --workspace --locked`, `make test`, and `visaservice/libeval/verify.sh` after a change in `libeval`). If the task touches a "Gate escalation" path, the netns tier
    is part of the gate here too.
 2. Push the task branch, then `pd pointer tN "<repo>:<task-branch> @ <sha>"`.
 3. Merge the task branch into the target branch: `git fetch`, check out
@@ -753,7 +753,8 @@ Read it before writing code — do not rely on a summary here. (`CLAUDE.md` besi
 it is just an `@AGENTS.md` include, not a second document.)
 
 The checks CI runs — `cargo fmt --all --check`, `cargo build --workspace
---locked`, `make test` — are in `docs/BUILD.md` under "Building and testing";
+--locked`, `make test`, and `visaservice/libeval/verify.sh` (the proofs; after a
+change in `libeval`) — are in `docs/BUILD.md` under "Building and testing";
 run them before every push. Prefer a component's `Makefile` over bare
 cargo: the targets carry required feature flags, and a bare `cargo build` fails
 misleadingly in `common/`.

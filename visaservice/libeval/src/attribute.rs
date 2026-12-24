@@ -1,28 +1,39 @@
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime};
 
+#[cfg(verus_only)]
+use crate::verus_specs::{attr_key, attr_source, attr_values, has_text};
 use thiserror::Error;
+use vstd::prelude::*;
 
 /// Internally sourced attributes
 pub const SOURCE_ZPR: &str = "zpr";
 
-pub const ROLE_NODE: &str = "node";
-pub const ROLE_ADAPTER: &str = "adapter";
+vstd::prelude::verus! {
+pub const ROLE_NODE: &'static str = "node";
+pub const ROLE_ADAPTER: &'static str = "adapter";
+}
 
 pub const NEVER_EXPIRES: Duration = Duration::from_secs(60 * 60 * 60 * 24 * 365 * 100); // 100 years
 
 pub mod key {
 
+    vstd::prelude::verus! {
     /// used to be called EPID
-    pub const ZPR_ADDR: &str = "zpr.addr";
+    pub const ZPR_ADDR: &'static str = "zpr.addr";
+    }
 
     /// Dock ZPR address
     pub const CONNECT_VIA: &str = "zpr.connect_via";
 
+    vstd::prelude::verus! {
     /// List of services provided.
-    pub const SERVICES: &str = "zpr.services";
+    pub const SERVICES: &'static str = "zpr.services";
+    }
 
-    pub const ACTOR_HASH: &str = "zpr.actor_hash";
+    vstd::prelude::verus! {
+    pub const ACTOR_HASH: &'static str = "zpr.actor_hash";
+    }
 
     /// Per-connection session id, minted by the VS at authenticate/reconnect
     /// time (zipline#123, PR #41 review): binds a VS-API handle to the exact
@@ -30,8 +41,10 @@ pub mod key {
     /// reuse or a reconnect back to life.
     pub const SESSION: &str = "zpr.session";
 
+    vstd::prelude::verus! {
     /// CN value
-    pub const CN: &str = "device.zpr.adapter.cn";
+    pub const CN: &'static str = "device.zpr.adapter.cn";
+    }
 
     /// Authority attribute for the device (node/adapter) identity namespace.
     /// Value names the authentication method/issuer, e.g. [AUTHORITY_METHOD_BOOTSTRAP].
@@ -44,8 +57,10 @@ pub mod key {
     /// authentication path.
     pub const AUTHORITY_METHOD_BOOTSTRAP: &str = "zpr-bootstrap";
 
+    vstd::prelude::verus! {
     /// "zpr.config_id"
-    pub const CONFIG_ID: &str = "zpr.config_id";
+    pub const CONFIG_ID: &'static str = "zpr.config_id";
+    }
 
     /// A trusted-service grant of the connecting device's requested ZPR address
     /// (zipline#99). `zpr.addr` remains the actor's committed address and the
@@ -60,11 +75,15 @@ pub mod key {
     /// Substrate address is a SocketAddr.to_string()
     pub const SUBSTRATE_ADDR: &str = "zpr.substrate_addr";
 
+    vstd::prelude::verus! {
     /// One of the ROLE_ constants.
-    pub const ROLE: &str = "zpr.role";
+    pub const ROLE: &'static str = "zpr.role";
+    }
 
+    vstd::prelude::verus! {
     /// Policy install version when actor last authenticated/permitted.
-    pub const VINST: &str = "zpr.vinst";
+    pub const VINST: &'static str = "zpr.vinst";
+    }
 
     /// Link cost
     pub const LINK_COST: &str = "link.zpr.cost";
@@ -79,6 +98,7 @@ pub mod key {
     pub const POLICY_STAMPED: [&str; 4] = [ROLE, SERVICES, VINST, CONFIG_ID];
 }
 
+// TRUSTED: the error's text only; no proof depends on it.
 #[derive(Debug, Error)]
 pub enum AttributeError {
     #[error("attribute is not single-valued: {0}")]
@@ -233,11 +253,6 @@ impl Attribute {
         Ok(&self.value[0])
     }
 
-    /// Return true if this is a single valued attribute and the value matches.
-    pub fn is_single_value(&self, value: &str) -> bool {
-        self.value.len() == 1 && self.value[0] == value
-    }
-
     /// Get a "human" formatted version of the value. When there is only one
     /// value you get a simple String. When there are multiple values they are
     /// joined with comma.
@@ -253,32 +268,96 @@ impl Attribute {
         self.expires_at
     }
 
+    /// True if the attribute has expired by now.
     pub fn is_expired(&self) -> bool {
-        SystemTime::now() > self.expires_at
+        self.is_expired_at(SystemTime::now())
     }
 
-    pub fn value_has(&self, v: &str) -> bool {
-        self.value.iter().any(|s| s == v)
+    /// True if the attribute has expired by `now`. A decision that looks at several
+    /// attributes reads the clock once and judges them all at that time.
+    pub fn is_expired_at(&self, now: SystemTime) -> bool {
+        now > self.expires_at
+    }
+}
+
+verus! {
+
+/// An attribute the visa service itself puts on an actor: one value, from [SOURCE_ZPR], that does not expire.
+// TRUSTED: builds the attribute from its two arguments; test_stamp in this file checks each field.
+#[verifier::external_body]
+pub(crate) fn stamp(key: &str, value: &str) -> (attr: Attribute)
+    ensures
+        attr_key(attr) == key@,
+        attr_values(attr).len() == 1,
+        attr_values(attr)[0]@ == value@,
+        attr_source(attr) == "zpr"@,
+{
+    Attribute::builder(key)
+        .expires_in(NEVER_EXPIRES)
+        .value(value)
+}
+
+impl Attribute {
+    /// Return true if this is a single valued attribute and the value matches.
+    pub fn is_single_value(&self, value: &str) -> (matches: bool)
+        ensures matches == (attr_values(*self).len() == 1 && attr_values(*self)[0]@ == value@),
+    {
+        let values = self.get_value();
+        values.len() == 1 && values[0].as_str() == value
     }
 
-    pub fn value_has_all(&self, vs: &[String]) -> bool {
-        for v in vs {
-            if !self.value_has(v) {
+    /// True if `v` is one of the attribute's values.
+    pub fn value_has(&self, v: &str) -> (found: bool)
+        ensures found == has_text(attr_values(*self), v@),
+    {
+        let values = self.get_value();
+        for i in 0..values.len()
+            invariant
+                values@ == attr_values(*self),
+                // None of the values looked at so far is `v`.
+                forall|j: int| 0 <= j < i ==> #[trigger] values@[j]@ != v@,
+        {
+            if values[i].as_str() == v {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if every one of `vs` is one of the attribute's values.
+    pub fn value_has_all(&self, vs: &[String]) -> (found: bool)
+        ensures found == (forall|i: int| 0 <= i < vs@.len() ==> has_text(attr_values(*self), #[trigger] vs@[i]@)),
+    {
+        for i in 0..vs.len()
+            invariant
+                // Every value looked at so far was found.
+                forall|j: int| 0 <= j < i ==> has_text(attr_values(*self), #[trigger] vs@[j]@),
+        {
+            if !self.value_has(vs[i].as_str()) {
                 return false;
             }
         }
         true
     }
 
-    pub fn value_has_any(&self, vs: &[String]) -> bool {
-        for v in vs {
-            if self.value_has(v) {
+    /// True if at least one of `vs` is one of the attribute's values.
+    pub fn value_has_any(&self, vs: &[String]) -> (found: bool)
+        ensures found == (exists|i: int| 0 <= i < vs@.len() && has_text(attr_values(*self), #[trigger] vs@[i]@)),
+    {
+        for i in 0..vs.len()
+            invariant
+                // No value looked at so far was found.
+                forall|j: int| 0 <= j < i ==> !has_text(attr_values(*self), #[trigger] vs@[j]@),
+        {
+            if self.value_has(vs[i].as_str()) {
                 return true;
             }
         }
         false
     }
 }
+
+} // verus!
 
 /// Compare attrs by stable policy content (key + values) only. Regular
 /// [Attribute] equality includes `expires_at`
@@ -429,5 +508,24 @@ mod tests {
         let a = vec![Attribute::builder("k").values(vec!["x", "y"])];
         let b = vec![Attribute::builder("k").values(vec!["y", "x"])];
         assert!(!attributes_equivalent(&a, &b));
+    }
+
+    /// Checks what the proofs take on trust about [stamp].
+    #[test]
+    fn test_is_expired_at_contract() {
+        let expires = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let step = Duration::from_nanos(1);
+        let attr = Attribute::builder("a").expires(expires).value("1");
+        assert!(!attr.is_expired_at(expires - step));
+        assert!(!attr.is_expired_at(expires));
+        assert!(attr.is_expired_at(expires + step));
+    }
+
+    #[test]
+    fn test_stamp() {
+        let attr = stamp("k", "v");
+        assert_eq!((attr.get_key(), attr.get_source()), ("k", SOURCE_ZPR));
+        assert_eq!(attr.get_value(), ["v".to_string()]);
+        assert!(!attr.is_expired());
     }
 }

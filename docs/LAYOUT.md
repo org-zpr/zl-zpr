@@ -148,7 +148,8 @@ Needs OpenSSL, and a running Redis/Valkey at run time. Component-specific
 agent instructions are in [`visaservice/AGENTS.md`](../visaservice/AGENTS.md).
 
 `libeval` is where an issuance decision is actually made: changes there change
-the security posture of the whole system.
+the security posture of the whole system. Its decisions are formally proven; read
+[`visaservice/libeval/AGENTS.md`](../visaservice/libeval/AGENTS.md) first.
 
 ### `compiler/`
 

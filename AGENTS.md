@@ -95,6 +95,7 @@ Read these before making the change, not after.
 | Changing ZPL syntax or semantics, or the compiler | `docs/ZPL.md` |
 | Changing visa issuance, revocation, or the evaluator | `docs/VISA_SERVICE.md`, `docs/SECURITY_MODEL.md` |
 | Changing how the visa service applies control operations (the journal, the applier, epochs on node messages, per-node delivery, the housekeeper), or working on org-zpr/zl-zipline#354 | `docs/VS_CONTROL_JOURNAL.md`, `docs/VISA_SERVICE.md` |
+| Changing anything in `visaservice/libeval`: its decisions are formally proven, and a contract or an assumption changes only with the operator's approval | `visaservice/libeval/AGENTS.md`, `docs/VISA_SERVICE.md` ("What is proven") |
 | Changing authentication, identity, attributes, or trusted services | `docs/SECURITY_MODEL.md`, `docs/VISA_SERVICE.md` |
 | Changing packet formats, links, forwarding, or compression | `docs/ZDP.md` |
 | Changing Zode links: who dials, acceptance, link lifecycle, link-state reports, forwarding (traffic over Zode links), or how the relay hosts the visa service | `docs/ZODE_LINKS.md`, `docs/ZDP.md`, `docs/ROUTING.md` |
