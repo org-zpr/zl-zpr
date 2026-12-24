@@ -23,3 +23,5 @@ with zpc 0.21.0 (v0.18.1-23-g3e16a94, compiler `feature/zodes`).
 (v0.18.1-23-g3e16a94, compiler `feature/zodes`).
 `zodes-nat.bin2` (zl-zipline#332) was compiled with this repository's
 zpc 0.21.0 (`feature/zbolt` at 357577e7).
+`zodes-visa-role.bin2` (zl-zipline#384) was compiled with this repository's
+zpc 0.21.1 (`main` at 76a79f37).
