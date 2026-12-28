@@ -518,10 +518,10 @@ fn plan(
 /// through the one predicate of freshness: the shape of every recheck of a
 /// live visa (a reauthorize, a join, a refresh result, a deadline).
 ///
-/// - The node's core visas (`core_visas::is_core_flow`; its VSS visa only at
-///   `vss_port`, the port it registered, and none if it registered none) are
-///   never revoked here: they follow its join, not its attributes, are
-///   revoked only when the join is over, and nothing renews one revoked.
+/// - The node's core visas (`core_visas::is_core_flow`; those of its VSS
+///   connection only at `vss_port`, the port it registered, and none if it
+///   registered none) are never revoked here: they follow its join, not its
+///   attributes, and nothing renews one revoked.
 /// - Unknown means no. When `actor` was not re-enriched (`enriched` false),
 ///   its trusted-service attributes are unknown; and another stored end that
 ///   fails the predicate ([crate::attr_refresh::is_fresh]) is unknown. Each
@@ -567,7 +567,7 @@ pub(super) fn no_longer_allowed(
         .into_iter()
         .filter(|(id, metadata)| {
             let bootstrap = metadata.zpl == BOOTSTRAP_VISA_ZPL;
-            let core = is_core_flow(asm, &addr, vss_port, &metadata.five_tuple);
+            let core = is_core_flow(asm, &addr, vss_port, metadata);
             let ft = &metadata.five_tuple;
             let known = enriched && !unknown(&ft.source_addr) && !unknown(&ft.dest_addr);
             revokes(bootstrap, core, known, || {
@@ -668,8 +668,8 @@ mod tests {
     use crate::connection_control::ConnectionControl;
     use crate::connection_control::tests::{
         OIDC_LIFETIME_SECS, create_zode_files_visa, create_zode_files_visa_read_at,
-        create_zode_visa_read_at, has_user_attrs, make_zode_oidc_policy_full, zode_fixture_on,
-        zode_login, zode_logout,
+        create_zode_visa_as, create_zode_visa_read_at, has_user_attrs, make_zode_oidc_policy_full,
+        zode_fixture_on, zode_login, zode_logout,
     };
     use crate::db::{FakeDb, FaultMode};
     use crate::visareq_worker::race_gate;
@@ -1011,6 +1011,7 @@ mod tests {
     /// registered port.
     #[tokio::test]
     async fn test_a_logout_without_re_enrichment_revokes_every_visa_of_the_actor() {
+        use libeval::eval_result::Direction::{Forward, Reverse};
         for (cn, moved) in [("zode-357r11.zpr", true), ("zode-357r12.zpr", false)] {
             let (asm, event_rx, _db) = new_assembly_with_event_rx_and_db(None).await;
             std::mem::forget(event_rx);
@@ -1044,9 +1045,10 @@ mod tests {
                 .await
                 .unwrap();
             let visa = create_zode_files_visa(&asm, addr).await;
-            // The Zode's VS-API request flow and its VSS flow at the port it
-            // registered (core visas), and two flows that are not: one to the
-            // visa service's address, one from it to another port of the Zode.
+            // The Zode's VS-API request flow, its VSS flow at the port it
+            // registered and its replies on that flow (core visas), and three
+            // flows that are not: one to the visa service's address, one from
+            // it to another port of the Zode, and replies from that port.
             let vss_port = 9877;
             let registered = SocketAddr::new(addr, vss_port);
             asm.state_db
@@ -1062,18 +1064,20 @@ mod tests {
             let generation = asm.journal.mark.read().start();
             let mut to_vs = Vec::new();
             let flows = [
-                ((addr, 0), (vs_addr, vsapi_port)),
-                ((vs_addr, 0), (addr, vss_port)),
-                ((addr, 40000), (vs_addr, 5002)),
-                ((vs_addr, 0), (addr, vss_port + 1)),
+                ((addr, 0), (vs_addr, vsapi_port), Forward),
+                ((vs_addr, 0), (addr, vss_port), Forward),
+                ((addr, vss_port), (vs_addr, 38337), Reverse),
+                ((addr, 40000), (vs_addr, 5002), Forward),
+                ((vs_addr, 0), (addr, vss_port + 1), Forward),
+                ((addr, vss_port + 1), (vs_addr, 38337), Reverse),
             ];
-            for (from, to) in flows {
-                let stored = create_zode_visa_read_at(&asm, addr, from, to, "", generation)
+            for (from, to, direction) in flows {
+                let stored = create_zode_visa_as(&asm, addr, from, to, "", direction, generation)
                     .await
                     .expect("the visa is stored");
                 to_vs.push(stored.visa.issuer_id);
             }
-            let [vsapi, vss, other, not_vss] = to_vs[..] else {
+            let [vsapi, vss, reply, other, not_vss, not_vss_reply] = to_vs[..] else {
                 unreachable!()
             };
 
@@ -1112,6 +1116,14 @@ mod tests {
                 "moved: {moved}: VS-API visa revoked"
             );
             assert!(!revoked.contains(&vss), "moved: {moved}: VSS visa revoked");
+            assert!(
+                !revoked.contains(&reply),
+                "moved: {moved}: VSS reply visa revoked"
+            );
+            assert!(
+                revoked.contains(&not_vss_reply),
+                "moved: {moved}: reply visa of an unregistered port kept"
+            );
             assert!(
                 revoked.contains(&not_vss),
                 "moved: {moved}: unregistered port kept"
@@ -1206,6 +1218,76 @@ mod tests {
             .await
             .unwrap();
         assert!(revoked.contains(&bootstrap), "kept as a core visa");
+    }
+
+    /// The node's replies on the visa service's VSS connection to it travel
+    /// under a visa the node asked for, `node:VSS -> vs:<port>`. A recheck
+    /// keeps it as it keeps the VSS visa: revoked, the node could no longer
+    /// acknowledge a push, nor receive the revocation if another node on the
+    /// path handles it first. A visa for requests from the same port is no
+    /// part of that connection, so it is revoked.
+    #[tokio::test]
+    async fn test_a_recheck_keeps_the_visa_for_replies_on_the_vss_connection() {
+        use crate::core_visas::tests::{VSS_PORT, build_net};
+        use crate::visareq_worker::{VisaDecision, request_visa_wait_response};
+        use libeval::eval_result::Direction;
+
+        let (asm, _relay, zode) = build_net().await;
+        let vs_addr = asm.config.get_vs_addr();
+        // The port the visa service dialed from: a visa's metadata keeps it.
+        let dialed_from = 38337;
+        let reply = zpr::vsapi_types::PacketDesc::new_tcp(
+            &zode.to_string(),
+            &vs_addr.to_string(),
+            VSS_PORT,
+            dialed_from,
+        )
+        .unwrap();
+        let VisaDecision::Allow(reply, _) = request_visa_wait_response(
+            &asm,
+            &zode,
+            reply,
+            asm.journal.mark.read(),
+            crate::config::DEFAULT_VISA_REQ_TIMEOUT,
+        )
+        .await
+        .unwrap() else {
+            panic!("policy allows the node's replies on the VSS connection");
+        };
+        let metadata = asm
+            .visa_mgr
+            .get_visa_metadata_by_id(reply.issuer_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.direction, Direction::Reverse, "a reply visa");
+        assert_eq!(metadata.five_tuple.dest_port, dialed_from);
+        let request = create_zode_visa_read_at(
+            &asm,
+            zode,
+            (zode, VSS_PORT),
+            (vs_addr, dialed_from),
+            "",
+            asm.journal.mark.read().start(),
+        )
+        .await
+        .expect("the visa is stored");
+
+        let actor = asm
+            .actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(&zode)
+            .unwrap();
+        let writes = asm.visa_mgr.hold_visa_writes().await;
+        let revoked = no_longer_allowed(&asm, &writes, &actor, Some(VSS_PORT), false);
+        assert!(
+            revoked.contains(&request.visa.issuer_id),
+            "a visa for requests from the VSS port is kept"
+        );
+        assert!(
+            !revoked.contains(&reply.issuer_id),
+            "the visa for replies on the VSS connection is revoked"
+        );
     }
 
     /// The decision per visa: a core visa is kept whatever its verdict, even

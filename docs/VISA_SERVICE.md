@@ -748,12 +748,29 @@ arrive. The ingress then
 supersedes the older visa and rebinds the live stream (ZODE_LINKS.md J11),
 and every other hop already holds the new visa. **Issuing or renewing a core
 visa never revokes the one it supersedes**: superseded visas expire on their
-own. Otherwise core visas are revoked like any visa (a policy that denies
-them, a link going down under them), and all of a node's core visas are
-revoked when its join ends, by a rejoin's teardown or a disconnect.
+own. No recheck of live visas (a policy install, an attribute change, a join,
+a deadline) revokes a core visa of a node whose join stands. One whose path
+loses a link or a transit node, also by a policy install, is revoked like any
+visa, and all of a node's core visas are revoked when its join ends, by a
+rejoin's teardown or a disconnect.
 **Core visas carry no session keys** (an empty `KeySet`), because the
 bootstrap visas they supersede cannot carry any and J11 refuses a rebind
 across a key change (see "Design decisions").
+
+**The node's replies on the VSS connection** travel under a visa of their own,
+`node:VSS -> vs:<port>`, for replies only
+([#385](https://github.com/org-zpr/zl-zipline/issues/385)). The node asks for
+it like any visa; the visa service neither mints nor renews it. It expires at
+every hop at the same time, and the node's next packet asks for a new one. But
+every recheck keeps it, as it keeps the three core visas
+(`core_visas::is_core_flow`): without it the node cannot acknowledge anything
+pushed to it. If a recheck revoked it and the relay dropped it first, the node
+could not acknowledge even that revocation, and would hear of no other until
+the visa service gave up on the connection. The match is on the reply role,
+the two addresses and the port the node registered its VSS at. The
+destination port is not matched: the visa's record has the port the visa
+service dialed from, which changes with every connection. A visa for requests
+from the VSS port is rechecked like any other.
 
 ---
 

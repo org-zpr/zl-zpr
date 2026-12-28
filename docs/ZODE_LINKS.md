@@ -795,11 +795,17 @@ J9. **The visa service renews them.** It re-mints a Zode's three core visas
     still grantable to the Zode, and once that visa has passed `RENEW_AT`
     (2/3 of its lifetime, operator decision, 2026-11-13), mints a new one, delivered ingress last
     like J5a. Issuing or renewing a core visa never revokes the one it
-    supersedes, which expires on its own. Core visas are otherwise revoked
-    like any visa (a policy that denies them, a link going down under them),
-    and all of a Zode's core visas are revoked when its join ends (a rejoin or
+    supersedes, which expires on its own. No recheck of live visas (a policy
+    install, an attribute change) revokes a core visa while the Zode's join
+    stands. One whose path loses a link or a transit node is revoked like any
+    visa, and all of a Zode's core visas are revoked when its join ends (a rejoin or
     a disconnect). A failed mint
     or push is retried on the next heartbeat.
+    *Not renewed:* the visa for the Zode's replies on the VSS connection
+    (`Zode:VSS → visa service`, any port). The Zode asks for it itself, so when
+    it expires, at every hop at once, the next packet asks for a new one. A
+    recheck keeps it as it keeps the core visas (#385): without it the Zode
+    cannot acknowledge a push.
 J10. **Fallback: a broken session means rejoin.** If a Zode's VS-API session
     fails for any reason, including its core visas lapsing, it closes its
     initial link and dials it again. That is J1–J6: fresh bootstrap visas, then

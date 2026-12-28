@@ -682,7 +682,7 @@ pub(super) fn and_outliving(
                 .into_iter()
                 .filter(|(_, metadata)| {
                     metadata.zpl != BOOTSTRAP_VISA_ZPL
-                        && !is_core_flow(asm, &addr, vss_port, &metadata.five_tuple)
+                        && !is_core_flow(asm, &addr, vss_port, metadata)
                 })
                 .map(|(id, _)| id),
         );
@@ -866,7 +866,7 @@ fn revoked_unjudged(
                 .filter(|end| *end != vs_addr)
                 .any(|node| {
                     let port = if node == addr { vss_port } else { None };
-                    is_core_flow(asm, &node, port, ft)
+                    is_core_flow(asm, &node, port, metadata)
                 });
             // Only a bootstrap visa is ever judged here, on its peering
             // alone: no actor is read.
@@ -1234,7 +1234,7 @@ mod tests {
     async fn test_a_node_with_unknown_attributes_keeps_its_join_at_the_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let (asm, node) = red_node_fixture(dir.path()).await;
-        let [vsapi, vss, _bootstrap, _other] = node_visas(&asm, node).await;
+        let [vsapi, vss, reply, _bootstrap, _other] = node_visas(&asm, node).await;
         let deadline = SystemTime::now();
         let session = actor_session(&stored(&asm, &node)).map(str::to_string);
         crate::journal::notice::flush(&asm, SOURCE, Requester::Service("test"))
@@ -1266,6 +1266,7 @@ mod tests {
         let revoked = revoked_on(&asm, &node).await;
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
+        assert!(!revoked.contains(&reply), "the VSS reply visa is kept");
         assert_eq!(asm.freshness.deadline(&node), None, "the deadline is met");
     }
 
@@ -1291,7 +1292,7 @@ mod tests {
             ],
         );
         assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
-        let [vsapi, vss, _bootstrap, other] = node_visas(&asm, node).await;
+        let [vsapi, vss, reply, _bootstrap, other] = node_visas(&asm, node).await;
         // Services the install would recalculate if it judged the node.
         let mut held = stored(&asm, &node);
         held.set_services(["svc-gone".to_string()].into());
@@ -1309,6 +1310,7 @@ mod tests {
         let revoked = revoked_on(&asm, &node).await;
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
+        assert!(!revoked.contains(&reply), "the VSS reply visa is kept");
         assert!(revoked.contains(&other), "the other visa is revoked");
         crate::test_helpers::assert_kept_unknown_node_is_due(&asm, &node);
     }
@@ -1504,7 +1506,7 @@ mod tests {
         let (asm, node) = red_node_fixture(dir.path()).await;
         let request = refresh_to(&asm, node, "red");
         assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
-        let [vsapi, vss, bootstrap, other] = node_visas(&asm, node).await;
+        let [vsapi, vss, reply, bootstrap, other] = node_visas(&asm, node).await;
         let vinst = asm.policy_mgr.get_current().vinst();
         let held = stored(&asm, &node);
 
@@ -1524,7 +1526,7 @@ mod tests {
         assert!(asm.topo_mgr.has_node(&node), "the node is kept");
         assert_eq!(stored(&asm, &node), held, "and its actor");
         let revoked = revoked_on(&asm, &node).await;
-        for visa in [vsapi, vss, bootstrap, other] {
+        for visa in [vsapi, vss, reply, bootstrap, other] {
             assert!(!revoked.contains(&visa), "no visa is revoked");
         }
     }
@@ -2270,7 +2272,7 @@ mod tests {
     async fn test_a_deadline_keeps_a_nodes_join_and_core_visas_and_revokes_the_rest() {
         let dir = tempfile::tempdir().unwrap();
         let (asm, node, _visa) = never_fixture(dir.path(), true).await;
-        let [vsapi, vss, bootstrap, other] = node_visas(&asm, node).await;
+        let [vsapi, vss, reply, bootstrap, other] = node_visas(&asm, node).await;
         let deadline = notice_naming(&asm, node).await;
         assert_eq!(
             deadline_passes(&asm, node, deadline).await,
@@ -2281,6 +2283,7 @@ mod tests {
         assert!(revoked.contains(&other), "the other visa is revoked");
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
+        assert!(!revoked.contains(&reply), "the VSS reply visa is kept");
         assert!(
             revoked.contains(&bootstrap),
             "no peering keeps the bootstrap visa"
@@ -2365,7 +2368,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let [vsapi, vss, _bootstrap, _other] = node_visas(&asm, node).await;
+        let [vsapi, vss, reply, _bootstrap, _other] = node_visas(&asm, node).await;
         crate::auth_sweep::start_change_deadlines(&asm).await;
         every_deadline_passes(
             &asm,
@@ -2375,6 +2378,7 @@ mod tests {
         let revoked = revoked_on(&asm, &node).await;
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
+        assert!(!revoked.contains(&reply), "the VSS reply visa is kept");
     }
 
     /// F2: a refresh is bound to the lookup identities it fetched with. One
@@ -3137,7 +3141,7 @@ mod tests {
     /// provider is fresh. Beside it the node's VS-API, VSS, bootstrap and
     /// other visas ([node_visas]). Returns the assembly, the node, its visa
     /// to the provider, and those four.
-    async fn node_end_fixture(dir: &std::path::Path) -> (Arc<Assembly>, IpAddr, u64, [u64; 4]) {
+    async fn node_end_fixture(dir: &std::path::Path) -> (Arc<Assembly>, IpAddr, u64, [u64; 5]) {
         use crate::connection_control::tests::create_zode_visa_read_at;
         let (asm, _attrs, node, _visa) = attr_visa_fixture(Arc::new(FakeDb::new()), dir).await;
         let mut actor = stored(&asm, &node);
@@ -3224,7 +3228,7 @@ mod tests {
         let mut wrong = Vec::new();
         for case in ["reauthorize", "join", "refresh"] {
             let dir = tempfile::tempdir().unwrap();
-            let (asm, node, to_provider, [vsapi, vss, _bootstrap, _other]) =
+            let (asm, node, to_provider, [vsapi, vss, reply, _bootstrap, _other]) =
                 node_end_fixture(dir.path()).await;
             notice_naming(&asm, fixture_provider()).await;
             let mut dropped = stored(&asm, &node);
@@ -3260,7 +3264,10 @@ mod tests {
             if !revoked.contains(&to_provider) {
                 wrong.push(format!("{case}: the visa to the unknown provider is kept"));
             }
-            if revoked.contains(&vsapi) || revoked.contains(&vss) {
+            if [vsapi, vss, reply]
+                .iter()
+                .any(|core| revoked.contains(core))
+            {
                 wrong.push(format!("{case}: a core visa is revoked"));
             }
         }
@@ -3275,7 +3282,7 @@ mod tests {
     async fn test_an_install_revokes_the_visas_of_an_end_a_notice_made_unknown() {
         use crate::journal::install::tests::attr_policy;
         let dir = tempfile::tempdir().unwrap();
-        let (asm, node, to_provider, [vsapi, vss, _bootstrap, _other]) =
+        let (asm, node, to_provider, [vsapi, vss, reply, _bootstrap, _other]) =
             node_end_fixture(dir.path()).await;
         notice_naming(&asm, node).await;
         install_policy(&asm, attr_policy(3600)).await;
@@ -3286,6 +3293,7 @@ mod tests {
         );
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
+        assert!(!revoked.contains(&reply), "the VSS reply visa is kept");
     }
 
     /// A visa cannot outlive its actors' validity, whatever accepts the
@@ -3298,7 +3306,7 @@ mod tests {
         let mut wrong = Vec::new();
         for case in ["reauthorize", "join"] {
             let dir = tempfile::tempdir().unwrap();
-            let (asm, node, to_provider, [vsapi, vss, bootstrap, other]) =
+            let (asm, node, to_provider, [vsapi, vss, reply, bootstrap, other]) =
                 node_end_fixture(dir.path()).await;
             let enrichment = Enrichment {
                 valid_until: Some(SystemTime::now() + Duration::from_secs(120)),
@@ -3322,7 +3330,12 @@ mod tests {
                     ));
                 }
             }
-            for (visa, what) in [(vsapi, "VS-API"), (vss, "VSS"), (bootstrap, "bootstrap")] {
+            for (visa, what) in [
+                (vsapi, "VS-API"),
+                (vss, "VSS"),
+                (reply, "VSS reply"),
+                (bootstrap, "bootstrap"),
+            ] {
                 if revoked.contains(&visa) {
                     wrong.push(format!("{case}: the {what} visa is revoked"));
                 }

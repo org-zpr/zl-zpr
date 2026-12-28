@@ -1157,8 +1157,14 @@ The master plan that sequenced the build is retired; its full text is
   exact flows (`core_visas::is_core_flow`); the VSS visa only at the port
   the node registered (`node:<z>:vss`, read on the applier before the plan,
   so no `registerVss` lands in between), and a node that registered none
-  has no VSS visa. Core visas are revoked only when the join is over, since
-  nothing renews a revoked one. The obligation sweep this replaces had the
+  has no VSS visa. The visa for the node's replies on the VSS connection,
+  which the node asks for itself, is kept with them
+  ([#385](https://github.com/org-zpr/zl-zipline/issues/385)): it matches by
+  its reply role and the registered port, whatever port of the visa service
+  it goes to, since its record has the port the visa service dialed from.
+  Revoked, it would leave the node unable to acknowledge a push. No recheck
+  revokes a core visa while the join stands, since nothing renews a revoked
+  one. The obligation sweep this replaces had the
   same gap.
 - **Admin operation identities (J3, gate answer; builder's limits).** An
   admin request names its operation in the `Idempotency-Key` header (the

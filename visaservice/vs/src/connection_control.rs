@@ -9159,7 +9159,22 @@ pub(crate) mod tests {
         zpl: &str,
         generation: u64,
     ) -> Result<crate::visa_mgr::VisaWithMetadata, ServiceError> {
-        use libeval::eval_result::{Direction, Hit};
+        use libeval::eval_result::Direction;
+        create_zode_visa_as(asm, addr, from, to, zpl, Direction::Forward, generation).await
+    }
+
+    /// [create_zode_visa_read_at] for a visa of either role: requests
+    /// (`Forward`) or replies (`Reverse`).
+    pub(crate) async fn create_zode_visa_as(
+        asm: &Arc<Assembly>,
+        addr: IpAddr,
+        from: (IpAddr, u16),
+        to: (IpAddr, u16),
+        zpl: &str,
+        direction: libeval::eval_result::Direction,
+        generation: u64,
+    ) -> Result<crate::visa_mgr::VisaWithMetadata, ServiceError> {
+        use libeval::eval_result::Hit;
         use libeval::route::Route;
         let pdesc = zpr::vsapi_types::PacketDesc::new_tcp(
             &from.0.to_string(),
@@ -9173,7 +9188,7 @@ pub(crate) mod tests {
                 asm,
                 &addr,
                 &pdesc,
-                &Hit::new_no_signal(0, Direction::Forward),
+                &Hit::new_no_signal(0, direction),
                 &Route::new_direct(addr.into()),
                 zpl,
                 0,

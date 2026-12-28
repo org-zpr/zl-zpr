@@ -16,8 +16,17 @@
 //! **A newer issue never revokes an older one.** The visas it supersedes -- a previous
 //! session's pair, a previous VSS visa, a renewed visa, the bootstrap pair -- are left to
 //! expire. Revoking them at issue time could pull a visa a node still uses before its
-//! replacement has reached every hop (ingress last, below). Core visas are revoked only when
-//! the join they belong to is over: by a rejoin (the bootstrap operation, `journal::bootstrap`) or a disconnect.
+//! replacement has reached every hop (ingress last, below). A recheck (a policy install, a
+//! change of attributes, a join, a deadline) never revokes a core visa of a node whose join
+//! stands ([is_core_flow]). They end with the join, by a rejoin (the bootstrap operation,
+//! `journal::bootstrap`) or a disconnect, with a link on their path, or at their expiry.
+//!
+//! **The node's replies on the VSS connection** (zl-zipline#385) travel under a visa of their
+//! own, `node:VSS -> vs:<port the visa service dialed from>`. The node asks for it like any
+//! visa, so it is neither minted nor renewed here: it expires at every hop at the same time,
+//! and the node's next packet asks for a new one. But a recheck keeps it like the core visas.
+//! If it revoked it, and another node on the path dropped it first, the node could acknowledge
+//! nothing more, that revocation included, until the visa service gave up on the connection.
 //!
 //! **Minting.** Every core visa goes through the ordinary visa-request pipeline, so policy
 //! evaluates it (the compiler's built-in "allow node access to visa service" and "allow visa
@@ -43,11 +52,13 @@ use std::net::IpAddr;
 use std::time::SystemTime;
 
 use libeval::attribute::key;
+use libeval::eval_result::Direction;
 use tracing::{debug, info};
 use zpr::vsapi_types::{CommFlag, PacketDesc, VsapiFiveTuple};
 
 use crate::assembly::Assembly;
 use crate::config;
+use crate::db::VisaMetadata;
 use crate::error::ServiceError;
 use crate::journal::mark::Reading;
 use crate::logging::targets::VISA;
@@ -79,18 +90,25 @@ fn vss_five_tuple(
     make_fivetuple_tcp(asm.config.get_vs_addr(), *node, 0, vss_port)
 }
 
-/// Whether `ft`, the five-tuple of a visa of `node`, is that of one of the node's core
-/// visas: its VSAPI pair ([vsapi_five_tuples]), or the visa service's VSS connection to it
-/// ([vss_five_tuple]) at `vss_port`, the port the node registered its VSS at
-/// (`node:<z>:vss`). A node that registered none has no VSS visa, and a flow from the visa
-/// service to any other port of the node is not one. Core visas follow the node's join and
-/// are revoked only when the join is over.
+/// Whether the visa of `metadata` carries the VS-API session of `node` or the visa service's
+/// VSS connection to it, in either direction. `vss_port` is the port the node registered its
+/// VSS at (`node:<z>:vss`); a node that registered none has no VSS connection, and a flow to
+/// or from any other port of the node is not one. Such a visa follows the node's join: a
+/// recheck never revokes it.
+///
+/// It is one of the node's core visas, its VSAPI pair ([vsapi_five_tuples]) or its VSS visa
+/// ([vss_five_tuple]), or the reply visa the node asked for (module docs):
+/// `node:vss_port -> vs:<any port>`, for replies only. Its destination port is not compared:
+/// the metadata has the five-tuple of the packet it was asked for, so the port the visa
+/// service dialed from, where the core visas have the wildcard they are minted with. A visa
+/// for *requests* from the VSS port is no part of the connection.
 pub(crate) fn is_core_flow(
     asm: &Assembly,
     node: &IpAddr,
     vss_port: Option<u16>,
-    ft: &VsapiFiveTuple,
+    metadata: &VisaMetadata,
 ) -> bool {
+    let ft = &metadata.five_tuple;
     // Equal as flows: both addresses, the protocol and both ports.
     let same = |core: &VsapiFiveTuple| {
         (core.source_addr, core.dest_addr, core.l4_protocol)
@@ -99,7 +117,18 @@ pub(crate) fn is_core_flow(
     };
     let vsapi = vsapi_five_tuples(asm, node).ok();
     let vss = vss_port.and_then(|port| vss_five_tuple(asm, node, port).ok());
-    vsapi.iter().flatten().chain(vss.iter()).any(same)
+    let vss_reply = vss_port
+        .filter(|_| metadata.direction == Direction::Reverse)
+        // The visa's own destination port, so that any one matches.
+        .and_then(|port| {
+            make_fivetuple_tcp(*node, asm.config.get_vs_addr(), port, ft.dest_port).ok()
+        });
+    vsapi
+        .iter()
+        .flatten()
+        .chain(vss.iter())
+        .chain(vss_reply.iter())
+        .any(same)
 }
 
 /// Err unless `session` is `node`'s current VS-API session: the `zpr.session` of its stored
@@ -742,7 +771,8 @@ pub(crate) mod tests {
     /// The end of a join (a relay's bootstrap request, `HeldVisaWrites::plan_rejoin`)
     /// revokes every VSS visa of that join, also one for a VSS port the node registered
     /// earlier and then replaced: issuance leaves the older one to expire, so the teardown
-    /// cannot go by the latest registered port alone.
+    /// cannot go by the latest registered port alone. It revokes the visa for the node's
+    /// replies on the VSS connection too.
     #[tokio::test]
     async fn a_rejoin_revokes_vss_visas_of_every_port() {
         let (asm, relay, zode) = build_net_with_policy(make_allow_policy_for_tcp_services(&[
@@ -756,6 +786,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let [fwd, rev] = issue_vsapi_visas(&asm, &zode, None).await.unwrap();
+        // The node's replies on the VSS connection, to the port the visa service dialed from.
+        let ft = make_fivetuple_tcp(zode, asm.config.get_vs_addr(), VSS_PORT, 38337).unwrap();
+        let reply = mint_core_visa(&asm, packet_for(&ft), asm.journal.mark.read())
+            .await
+            .unwrap();
+        let metadata = asm.visa_mgr.get_visa_metadata_by_id(reply).await.unwrap();
+        assert_eq!(metadata.unwrap().direction, Direction::Reverse);
 
         let writes = asm.visa_mgr.hold_visa_writes().await;
         let rejoin = writes
@@ -768,7 +805,7 @@ pub(crate) mod tests {
         writes.apply(rejoin);
         drop(writes);
 
-        for id in [first, second, fwd, rev] {
+        for id in [first, second, fwd, rev, reply] {
             assert!(
                 !not_revoked(&asm, id, &[relay, zode]).await,
                 "visa {id} revoked"

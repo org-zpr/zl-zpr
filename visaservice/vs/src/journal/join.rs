@@ -277,8 +277,9 @@ pub(super) async fn run(
     .await;
 
     if plan.outcome == Outcome::Applied {
+        let revoked = plan.visas.as_ref().map_or(0, VisaRevocation::count);
         let joined = apply(asm, request, plan, &actor_writes, &visa_writes);
-        info!(target: JOURNAL, "node {:?} joined at {} (journal position {})", joined.actor.get_cn(), gate, committed.position);
+        info!(target: JOURNAL, "node {:?} joined at {}, {revoked} visas revoked (journal position {})", joined.actor.get_cn(), gate, committed.position);
         let _ = request.joined.set(joined);
     } else {
         release_drawn(asm, plan.drawn);
