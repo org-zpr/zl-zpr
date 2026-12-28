@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Check the Verus proofs of the crate in the current directory. Each proven crate
 # has a `verify.sh` that runs this; CI's `proof` job runs those.
-# Arguments: the options that make Cargo pick the crate's proven targets, tests
-# included; `--list-trusted` after them only prints the assumptions.
+# Arguments: the Cargo options that pick the crate's proven target, such as
+# `--lib`; `--list-trusted` after them only prints the assumptions.
 #
 # 1. What the proofs take on trust is exactly what trusted.txt lists, so a new
 #    assumption can't go unnoticed. After a change that was agreed, write the
@@ -53,7 +53,7 @@ if [ "${*: -1}" = --list-trusted ]; then
   list_trusted
   exit
 fi
-targets=("$@")
+target=("$@")
 
 echo "Checking the list of assumptions"
 if ! diff -u trusted.txt <(list_trusted); then
@@ -80,12 +80,12 @@ install_verus() {
   mv -T "$work/verus" "$verus_dir" || [ -d "$verus_dir" ]
 }
 
-# Run the verifier over the library and its tests, with its output in $log.
+# Run the verifier over the target, with its output in $log.
 # --ignore-rust-version: Verus runs on its own Rust, which may be older than
 # the workspace's rust-version. Without color, which CI switches on: the script
 # reads this output.
 run_verus() {
-  CARGO_TERM_COLOR=never cargo-verus verus verify --locked --fwd-verus-args-to roots "${targets[@]}" --ignore-rust-version "$@" >"$log" 2>&1
+  CARGO_TERM_COLOR=never cargo-verus verus verify --locked --fwd-verus-args-to roots "${target[@]}" --ignore-rust-version "$@" >"$log" 2>&1
 }
 
 [ -d "$verus_dir" ] || install_verus
@@ -96,16 +96,18 @@ export RUSTUP_TOOLCHAIN="$VERUS_RUST-x86_64-unknown-linux-gnu"
 # Apart from the normal build, which another compiler makes.
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}/verus
 
-echo "Checking the proofs"
-# Passing is not enough: nothing is verified if the crate is no longer set up
-# for Verus. Cargo repeats the results of a crate that didn't change.
-# When vstd is built too, its results alone satisfy this; the wrong examples
-# below then fail, since nothing rejects them.
-if ! run_verus || ! grep -E 'results:: [1-9][0-9]* verified, 0 errors' "$log"; then
-  cat "$log"
-  echo "error: the proofs of $crate do not hold" >&2
-  exit 1
-fi
+# The build that ships and the test build, which holds the examples: they can
+# differ by `cfg(test)`. Passing is not enough: nothing is verified if the crate is
+# no longer set up for Verus. The target comes after all it depends on, so the
+# last result is its own. Cargo repeats the results of what didn't change.
+for profile in dev test; do
+  echo "Checking the proofs ($profile build)"
+  if ! run_verus --profile $profile || ! grep 'results::' "$log" | tail -1 | grep -E ' [1-9][0-9]* verified, 0 errors'; then
+    cat "$log"
+    echo "error: the proofs of $crate do not hold" >&2
+    exit 1
+  fi
+done
 
 echo "Checking that the wrong examples are rejected"
 # The names of the wrong examples, and those that mark an assertion.
@@ -121,7 +123,7 @@ cfgs=()
 for name in $wrong; do
   cfgs+=(--cfg "pdd_refute=\"$name\"")
 done
-run_verus -- "${cfgs[@]}" || true
+run_verus --profile test -- "${cfgs[@]}" || true
 # The errors there must be, and those there are: what, and where as file:line.
 # `runtime_assert` requires its argument to be true, so that is the error of an
 # assertion that doesn't hold. Any other error, such as one of the compiler,

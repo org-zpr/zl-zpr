@@ -917,7 +917,8 @@ Not proven:
   loading, and the index of node addresses (`Policy::node_cn_for_addr`).
 - Anything else in `vs`: that `build_visa` is given the right hit, path, keys and
   expiry, and what happens to a visa afterwards.
-- Anything in the nodes or in the compiler. That includes two things
+- Anything in the nodes, such as how a Zode reads the fields of a visa, or in the
+  compiler. That includes two things
   the reply rules rest on: that a node reports `opening` truthfully, and that
   the receiving Zode enforces the visa's role.
 - That a decision uses a fresh reading of the clock.
