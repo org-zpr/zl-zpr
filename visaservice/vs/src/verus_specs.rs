@@ -1,4 +1,4 @@
-//! The crate's one spec module, compiled only by the verifier. It states what a visa must grant ([grants]) and what the
+//! The crate's one spec module, compiled only by the verifier. It states what a visa must grant ([pep_grants]) and what the
 //! proofs assume about code the verifier does not check. Nothing here runs.
 //!
 //! Each spec of outside code is an assumption, so it has a `// TRUSTED: <why>` comment directly above it. Specs of the

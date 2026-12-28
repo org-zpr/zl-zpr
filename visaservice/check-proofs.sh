@@ -55,9 +55,9 @@ if [ "${*: -1}" = --list-trusted ]; then
 fi
 target=("$@")
 
-# Integration tests are targets of their own, which nothing here checks.
-if grep -rlE 'verus[[:space:]]*!' tests; then
-  echo "error: proofs and examples belong in src, not in tests" >&2
+# These are targets of their own, which nothing here checks.
+if grep -rlsE 'verus[[:space:]]*!' tests src/bin; then
+  echo "error: nothing checks proofs and examples in tests or src/bin" >&2
   exit 1
 fi
 
@@ -119,8 +119,8 @@ done
 
 echo "Checking that the wrong examples are rejected"
 # The names of the wrong examples, and those that mark an assertion.
-wrong=$(grep -rhoE 'cfg\(pdd_refute = "[^"]*"' src | cut -d'"' -f2 | sort)
-marked=$(grep -rhoE 'runtime_assert\(.*// must fail: .*' src | sed 's/.*: //' | sort)
+wrong=$(grep -rhoE 'pdd_refute *= *"[^"]*"' src | cut -d'"' -f2 | sort)
+marked=$(grep -rhoE '// must fail: .*' src | sed 's/.*: //' | sort)
 if [ -z "$wrong" ] || [ "$wrong" != "$marked" ]; then
   echo "error: each wrong example needs one assertion marked '// must fail: <name>'" >&2
   diff <(echo "$wrong") <(echo "$marked") >&2 || true
@@ -143,6 +143,10 @@ find src -name '*.rs' -exec awk -v prefix="$prefix" '
 ' {} + | sort >"$work/expected"
 awk '/^error/ && !/^error: could not compile/ { what = $0; getline; print what " at " ($1 == "-->" ? $2 : "?") }' "$log" |
   sort -u >"$work/found"
+if [ "$(wc -l <"$work/expected")" != "$(wc -l <<<"$wrong")" ]; then
+  echo "error: each '// must fail:' mark must end a line that has its 'runtime_assert('" >&2
+  exit 1
+fi
 if ! diff -u "$work/expected" "$work/found"; then
   cat "$log"
   echo "error: the wrong examples were not rejected as they should be (- missing, + unexpected)" >&2
