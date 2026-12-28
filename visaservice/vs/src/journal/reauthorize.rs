@@ -1208,6 +1208,76 @@ mod tests {
         assert!(revoked.contains(&bootstrap), "kept as a core visa");
     }
 
+    /// The node's replies on the visa service's VSS connection to it travel
+    /// under a visa the node asked for, `node:VSS -> vs:<port>`. A recheck
+    /// keeps it as it keeps the VSS visa: revoked, the node could no longer
+    /// acknowledge a push, nor receive the revocation if another node on the
+    /// path handles it first. A visa for requests from the same port is no
+    /// part of that connection, so it is revoked.
+    #[tokio::test]
+    async fn test_a_recheck_keeps_the_visa_for_replies_on_the_vss_connection() {
+        use crate::core_visas::tests::{VSS_PORT, build_net};
+        use crate::visareq_worker::{VisaDecision, request_visa_wait_response};
+        use libeval::eval_result::Direction;
+
+        let (asm, _relay, zode) = build_net().await;
+        let vs_addr = asm.config.get_vs_addr();
+        // The port the visa service dialed from: a visa's metadata keeps it.
+        let dialed_from = 38337;
+        let reply = zpr::vsapi_types::PacketDesc::new_tcp(
+            &zode.to_string(),
+            &vs_addr.to_string(),
+            VSS_PORT,
+            dialed_from,
+        )
+        .unwrap();
+        let VisaDecision::Allow(reply, _) = request_visa_wait_response(
+            &asm,
+            &zode,
+            reply,
+            asm.journal.mark.read(),
+            crate::config::DEFAULT_VISA_REQ_TIMEOUT,
+        )
+        .await
+        .unwrap() else {
+            panic!("policy allows the node's replies on the VSS connection");
+        };
+        let metadata = asm
+            .visa_mgr
+            .get_visa_metadata_by_id(reply.issuer_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.direction, Direction::Reverse, "a reply visa");
+        assert_eq!(metadata.five_tuple.dest_port, dialed_from);
+        let request = create_zode_visa_read_at(
+            &asm,
+            zode,
+            (zode, VSS_PORT),
+            (vs_addr, dialed_from),
+            "",
+            asm.journal.mark.read().start(),
+        )
+        .await
+        .expect("the visa is stored");
+
+        let actor = asm
+            .actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(&zode)
+            .unwrap();
+        let writes = asm.visa_mgr.hold_visa_writes().await;
+        let revoked = no_longer_allowed(&asm, &writes, &actor, Some(VSS_PORT), false);
+        assert!(
+            revoked.contains(&request.visa.issuer_id),
+            "a visa for requests from the VSS port is kept"
+        );
+        assert!(
+            !revoked.contains(&reply.issuer_id),
+            "the visa for replies on the VSS connection is revoked"
+        );
+    }
+
     /// The decision per visa: a core visa is kept whatever its verdict, even
     /// one that would revoke it, and with or without re-enrichment, and its
     /// verdict is not asked for; a bootstrap visa on a core flow follows its
