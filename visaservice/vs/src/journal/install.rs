@@ -749,8 +749,9 @@ fn plan(
 ///
 /// - one whose recorded path the install's `links` sever is revoked: it
 ///   crosses a link taken down or removed, or a node no longer transit;
-/// - a core visa of a node (`core_visas::is_core_flow`, its VSS visa only at
-///   its registered port in `vss_ports`) is kept: it follows the node's join;
+/// - a core visa of a node (`core_visas::is_core_flow`, those of its VSS
+///   connection only at its registered port in `vss_ports`) is kept: it
+///   follows the node's join;
 /// - a bootstrap visa is judged by its peering;
 /// - any other visa of an `unknown` actor is revoked unjudged: unknown means
 ///   no;
@@ -784,7 +785,7 @@ fn judge_visas(
             }
             let bootstrap = metadata.zpl == BOOTSTRAP_VISA_ZPL;
             let core = ends.iter().any(|end| {
-                is_core_flow(asm, end, vss_ports.get(end).copied(), &metadata.five_tuple)
+                is_core_flow(asm, end, vss_ports.get(end).copied(), metadata)
             });
             let enriched = !ends.iter().any(|end| unknown.contains(end));
             revokes(bootstrap, core, enriched, || {
@@ -1721,9 +1722,11 @@ pub(crate) mod tests {
 
     /// The core and bootstrap visas of [attr_visa_fixture]'s node, beside one
     /// that is neither, with its VSS registered at a port. Returns the visas:
-    /// VS-API, VSS, bootstrap, other.
-    pub(crate) async fn node_visas(asm: &Arc<Assembly>, node: IpAddr) -> [u64; 4] {
-        use crate::connection_control::tests::create_zode_visa_read_at;
+    /// VS-API, VSS, the node's replies on the VSS connection, bootstrap,
+    /// other.
+    pub(crate) async fn node_visas(asm: &Arc<Assembly>, node: IpAddr) -> [u64; 5] {
+        use crate::connection_control::tests::create_zode_visa_as;
+        use libeval::eval_result::Direction::{Forward, Reverse};
         let vss_port = 9877;
         asm.state_db
             .atomic_pipeline(&[
@@ -1739,13 +1742,20 @@ pub(crate) mod tests {
             .unwrap_or(crate::config::VSAPI_PORT);
         let generation = asm.journal.mark.read().start();
         let mut ids = Vec::new();
-        for (from, to, zpl) in [
-            ((node, 0), (vs_addr, vsapi_port), ""),
-            ((vs_addr, 0), (node, vss_port), ""),
-            ((node, 0), (vs_addr, vsapi_port), BOOTSTRAP_VISA_ZPL),
-            ((node, 40000), (vs_addr, 5002), ""),
+        for (from, to, zpl, direction) in [
+            ((node, 0), (vs_addr, vsapi_port), "", Forward),
+            ((vs_addr, 0), (node, vss_port), "", Forward),
+            // To the port the visa service dialed from.
+            ((node, vss_port), (vs_addr, 38337), "", Reverse),
+            (
+                (node, 0),
+                (vs_addr, vsapi_port),
+                BOOTSTRAP_VISA_ZPL,
+                Forward,
+            ),
+            ((node, 40000), (vs_addr, 5002), "", Forward),
         ] {
-            let stored = create_zode_visa_read_at(asm, node, from, to, zpl, generation)
+            let stored = create_zode_visa_as(asm, node, from, to, zpl, direction, generation)
                 .await
                 .expect("the visa is stored");
             ids.push(stored.visa.issuer_id);
@@ -1765,13 +1775,14 @@ pub(crate) mod tests {
         let (asm, _attrs, node, _visa) =
             attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
         give_attrfile_attr(&asm, node).await;
-        let [vsapi, vss, bootstrap, other] = node_visas(&asm, node).await;
+        let [vsapi, vss, reply, bootstrap, other] = node_visas(&asm, node).await;
         install_policy(&asm, attr_policy(7200)).await;
 
         let revoked = revoked_on(&asm, &node).await;
         assert!(revoked.contains(&other), "the other visa is revoked");
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
+        assert!(!revoked.contains(&reply), "the VSS reply visa is kept");
         assert!(
             revoked.contains(&bootstrap),
             "no peering keeps the bootstrap visa"
@@ -1925,13 +1936,14 @@ pub(crate) mod tests {
         let (asm, _attrs, node, _visa) =
             attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
         give_attrfile_attr(&asm, node).await;
-        let [vsapi, vss, bootstrap, other] = node_visas(&asm, node).await;
+        let [vsapi, vss, reply, bootstrap, other] = node_visas(&asm, node).await;
         install_policy(&asm, policy_without_attrfile(dir.path())).await;
 
         let revoked = revoked_on(&asm, &node).await;
         assert!(!revoked.contains(&other), "the other visa is judged, kept");
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
+        assert!(!revoked.contains(&reply), "the VSS reply visa is kept");
         assert!(
             revoked.contains(&bootstrap),
             "no peering keeps the bootstrap visa"
@@ -3105,7 +3117,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         give_team_claim(&asm, fixture_client(), !by_claim).await;
-        let [core, _vss, _bootstrap, _other] = node_visas(&asm, node).await;
+        let [core, _vss, _reply, _bootstrap, _other] = node_visas(&asm, node).await;
         std::fs::remove_file(&broken).unwrap();
         let stored = stored_policy(&db).await;
         FallbackFixture {
