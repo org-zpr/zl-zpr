@@ -403,8 +403,13 @@ zpr-dev --dry-run build                      # resolve and print the plan only
 | Tier | What runs | Prerequisites | Probe-gated |
 |---|---|---|---|
 | `unit` | the root `make test` in this repository's worktree, and `make test` in CoreDNS | none beyond the build | no |
+| `proof` | the formal proofs: each script listed in `PROOFS` in `zpr-dev/src/build/tiers.rs`, today `visaservice/libeval/verify.sh` | Linux x86-64, `curl`, `unzip`, `rustup`; network access on the first run, to download the pinned verifier | yes |
 | `netns` | the eighteen `core/integration-test/` scripts listed in `zpr-dev/src/build/tiers.rs`, against `dist/` binaries | Linux, and either (unprivileged user namespaces, `valkey-server`, `python3`, nftables NAT in a user namespace) or a reachable Docker daemon; also `io_uring`, which `zode-ping-test.sh` requires and which the runner does not probe | yes |
 | `docker` | `demo/dns-demo` deploy + `test-dns.sh` + `docker compose down -v` | `docker`, `docker compose` | yes |
+
+To add the proofs of another component, put a `verify.sh` in its directory
+that exits 0 only when every proof holds, add it to `PROOFS`, and run it in
+CI's `proof` job. A `verify.sh` that is not in the list fails the tier.
 
 The `docker` tier is the DNS demo; it is not the Docker fallback of the
 `netns` tier. `dns-demo` runs a relay Zode that hosts the visa service on its
@@ -426,7 +431,7 @@ records the literal request as `tests_requested`, lists every tier that did
 not run under `tests_skipped` with its reason (`not selected (--test unit)`,
 the probe's reason, or `not run: build failed`), and spells each gap out as a
 sentence under `notes` — so a run with `--test unit` says in its own
-words that the integration tiers never ran. `--note "<text>"` (repeatable)
+words that the proof and integration tiers never ran. `--note "<text>"` (repeatable)
 appends operator context to those notes, e.g. why a tier was run by hand
 instead.
 

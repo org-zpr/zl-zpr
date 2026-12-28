@@ -675,15 +675,24 @@ mod tests {
     fn skipped_phase_is_never_passed() {
         // Every tier selected, so only the skip keeps the run from green.
         let mut s = state(
-            &[Phase::Build, Phase::Unit, Phase::Netns, Phase::Docker],
+            &[
+                Phase::Build,
+                Phase::Unit,
+                Phase::Proof,
+                Phase::Netns,
+                Phase::Docker,
+            ],
             None,
         );
         let t0 = Instant::now();
-        let mut events = clean_run(&[Phase::Build, Phase::Unit, Phase::Docker], true);
+        let mut events = clean_run(
+            &[Phase::Build, Phase::Unit, Phase::Proof, Phase::Docker],
+            true,
+        );
         events.insert(
-            4,
+            6,
             (
-                4,
+                6,
                 Event::PhaseFinished(Phase::Netns, PhaseOutcome::Skipped("no userns".into())),
             ),
         );
@@ -701,7 +710,13 @@ mod tests {
     /// the tiers can fail it), nor before `Done`.
     #[test]
     fn all_green_after_a_clean_run() {
-        let selected = [Phase::Build, Phase::Unit, Phase::Netns, Phase::Docker];
+        let selected = [
+            Phase::Build,
+            Phase::Unit,
+            Phase::Proof,
+            Phase::Netns,
+            Phase::Docker,
+        ];
         let t0 = Instant::now();
         let mut s = state(&selected, None);
         let mut events = clean_run(&selected, true);

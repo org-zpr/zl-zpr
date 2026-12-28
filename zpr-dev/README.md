@@ -52,7 +52,7 @@ REF                 commit of this repository to build: tag, branch, short or
                     full sha; default HEAD
 --coredns <path>    the zl-zpr-coredns checkout; default
                     <repository root>/../zl-zpr-coredns
---test <list>       none | default | all | comma-separated from: unit, netns, docker
+--test <list>       none | default | all | comma-separated from: unit, proof, netns, docker
 --build-dir <path>  default <repository root>/.zpr-build/<first 12 chars of the sha>
 --keep              keep worktrees after a successful run
 --no-tarball        skip the dist tarball
@@ -86,7 +86,8 @@ In order, a run:
    and the Go dashboard in this repository; `make build` in CoreDNS. The
    eleven binaries are staged into `<build dir>/dist/`; logs go to
    `<build dir>/logs/`.
-3. runs the selected test tiers against those exact binaries.
+3. runs the selected test tiers against those exact binaries (`proof` checks
+   the sources they were built from).
 4. writes `dist/zpr-build-report.yaml`, which records both shas, the
    toolchain, binary digests and versions, and tier results — including
    recorded skips — and, on full success, the tarball
@@ -106,6 +107,10 @@ The tiers:
 - `unit` runs the root `make test` in this repository's worktree (every
   crate's tests, plus the visa service's Go and script tests against policy
   fixtures compiled by the tree's own `zplc`) and `make test` in CoreDNS.
+- `proof` checks the formal proofs listed in `PROOFS` (`src/build/tiers.rs`),
+  today those of the policy evaluator, `visaservice/libeval/verify.sh`. It
+  needs Linux x86-64, `curl`, `unzip` and `rustup`. The first run downloads
+  the pinned verifier and the Rust it runs on.
 - `netns` runs the fourteen `core/integration-test/` scripts against `dist/`.
   It needs Linux, and either its host prerequisites — unprivileged user
   namespaces (`unshare -nr true` succeeds; on Ubuntu 24.04+ set

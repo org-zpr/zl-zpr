@@ -328,13 +328,16 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
 
     prepare_build_dir(&build_dir, args.force, &[&root, &coredns])?;
 
-    // The end-to-end tiers' prerequisite probes (task B5), resolved before
+    // The probe-gated tiers' prerequisite probes (task B5), resolved before
     // any building: an explicitly requested tier that cannot run is a
     // gate-style finding — this machine cannot run what was asked — so the
     // run writes its report and exits 1 before fifteen minutes of cargo, not
     // after (approved Q1 on zipline#62). A default-selected tier's failure
     // becomes its skip reason.
-    let gates = if selection.contains("netns") || selection.contains("docker") {
+    let gates = if ["proof", "netns", "docker"]
+        .iter()
+        .any(|tier| selection.contains(tier))
+    {
         gate_tiers(&selection, &tiers::Probes::gather(false))
     } else {
         TierGates::default()
@@ -357,6 +360,7 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
             no_tarball: args.no_tarball,
             selection: &selection,
             netns_runner: gates.netns_runner,
+            proof_skip: gates.proof_skip,
             docker_skip: gates.docker_skip,
             valkey: gates.valkey,
             refused: gates.refused,
@@ -406,13 +410,14 @@ fn exciting_on_a_terminal(requested: bool) -> bool {
     requested
 }
 
-/// What the end-to-end tiers' prerequisite probes decided for one run,
-/// before anything is built. Empty (the default) when neither end-to-end
-/// tier is selected.
+/// What the tiers' prerequisite probes decided for one run, before anything
+/// is built. Empty (the default) when no probe-gated tier is selected.
 #[derive(Default)]
 struct TierGates {
     /// The netns route, as [`BuildInputs::netns_runner`] takes it.
     netns_runner: Option<Result<tiers::NetnsRunner, String>>,
+    /// The proof tier's skip reason, as [`BuildInputs::proof_skip`].
+    proof_skip: Option<String>,
     /// The docker tier's skip reason, as [`BuildInputs::docker_skip`].
     docker_skip: Option<String>,
     /// Where the probe found `valkey-server`.
@@ -422,7 +427,7 @@ struct TierGates {
     refused: BTreeMap<String, Tier>,
 }
 
-/// Applies the netns and docker gates to `probes` under the approved Q1
+/// Applies the proof, netns and docker gates to `probes` under the approved Q1
 /// policy (zipline#62): a default-selected tier that cannot run becomes a
 /// skip reason; an explicitly requested one is refused — printed as an
 /// error and recorded `skipped` with the error text, so the report still
@@ -436,6 +441,16 @@ fn gate_tiers(selection: &tiers::Selection, probes: &tiers::Probes) -> TierGates
         eprintln!("error: {error:#}");
         refused.insert(tier.to_string(), Tier::skipped(&error.to_string()));
     };
+    if selection.contains("proof") {
+        match tiers::check_gate(
+            "proof",
+            tiers::proof_gate(probes),
+            selection.is_explicit("proof"),
+        ) {
+            Ok(reason) => gates.proof_skip = reason,
+            Err(error) => refuse(&mut gates.refused, "proof", error),
+        }
+    }
     if selection.contains("netns") {
         match tiers::check_gate(
             "netns",
@@ -546,6 +561,7 @@ fn report_dry_run(
     let probes = tiers::Probes::gather(true);
     for (tier, gate) in [
         ("unit", tiers::TierGate::Run),
+        ("proof", tiers::proof_gate(&probes)),
         ("netns", tiers::netns_gate(&probes)),
         ("docker", tiers::docker_gate(&probes)),
     ] {
@@ -689,8 +705,19 @@ impl Tier {
     /// recorded — a skipped tier must be visible in the report and never
     /// presented as coverage (spec-003; zipline#62).
     pub fn skipped(reason: &str) -> Tier {
+        Tier::without_results("skipped", reason)
+    }
+
+    /// The report record of a tier that failed before anything in it ran,
+    /// with why: its plan could not be made.
+    pub fn failed(reason: &str) -> Tier {
+        Tier::without_results("failed", reason)
+    }
+
+    /// A tier of which nothing ran: its status and the reason.
+    fn without_results(status: &str, reason: &str) -> Tier {
         Tier {
-            status: "skipped".to_string(),
+            status: status.to_string(),
             reason: Some(reason.to_string()),
             repos: BTreeMap::new(),
             privilege: None,
@@ -840,6 +867,9 @@ struct BuildInputs<'a> {
     /// An *explicit* request already errored in `run()` through
     /// `check_gate`, so an `Err` here is always a plain skip.
     netns_runner: Option<Result<tiers::NetnsRunner, String>>,
+    /// When set, the proof tier's prerequisite probe failed and the tier is
+    /// recorded `skipped` with this reason, as `docker_skip` is.
+    proof_skip: Option<String>,
     /// When set, the docker tier's prerequisite probe failed and the tier is
     /// recorded `skipped` with this reason (task B5; approved Q1 on
     /// zipline#62 — an *explicit* probe failure errors in `run()` before
@@ -1028,6 +1058,17 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
     result
 }
 
+/// Reports `tier` as skipped by its probe, in the output and as `phase`'s
+/// outcome, and returns the entry that records it with the same `reason`.
+fn skip_tier(listener: &dyn Listener, tier: &str, phase: Phase, reason: &str) -> Tier {
+    listener.say(format!("{tier} tier: skipped ({reason})"));
+    listener.event(Event::PhaseFinished(
+        phase,
+        PhaseOutcome::Skipped(reason.to_string()),
+    ));
+    Tier::skipped(reason)
+}
+
 /// The body of [`execute_build`], everything but the closing `Done` event.
 /// Reports each phase to `inputs.listener`: `PhaseStarted`/`PhaseFinished`
 /// around the recipe builds and around each tier that runs; a tier skipped
@@ -1130,8 +1171,9 @@ fn build_and_test(inputs: &BuildInputs) -> Result<bool> {
     // -- the test tiers (tasks B4-B5), against the worktrees and dist/ --------
     // Only after a fully verified build: a tier run against a half-built set
     // would test binaries that will never ship. Tier order is fixed: unit
-    // (fast, per-repository `make test`), then netns, then docker — the two
-    // end-to-end tiers of task B5, both run against `dist/`. A probe-skipped
+    // (fast, per-repository `make test`), then proof (minutes), then netns
+    // and docker — the two end-to-end tiers of task B5, both run against
+    // `dist/`. A probe-skipped
     // tier is recorded `skipped: <reason>` and never presented as coverage.
     let mut tier_results: BTreeMap<String, Tier> = BTreeMap::new();
     // The tiers that failed, in run order: names the failure in the
@@ -1144,7 +1186,7 @@ fn build_and_test(inputs: &BuildInputs) -> Result<bool> {
         listener.event(Event::PhaseStarted(Phase::Unit));
         listener.say("unit tier:");
         let plans = tiers::unit_plan(inputs.recipes, &worktrees);
-        let outcome = tiers::run_unit(&plans, &logs, listener);
+        let outcome = tiers::run_plans(Phase::Unit, &plans, &logs, listener);
         if !outcome.passed {
             failed_tiers.push("unit");
         }
@@ -1153,6 +1195,36 @@ fn build_and_test(inputs: &BuildInputs) -> Result<bool> {
             PhaseOutcome::of(outcome.passed),
         ));
         tier_results.insert("unit".to_string(), Tier::from_outcome(&outcome));
+    }
+
+    // The proof tier: the formal proofs of the zl-zpr worktree's sources. It
+    // checks the sources, not the binaries in dist/. An unlisted proof script
+    // fails the tier at planning, like a drifted netns script list.
+    if failure.is_none() && inputs.selection.contains("proof") {
+        if let Some(reason) = &inputs.proof_skip {
+            tier_results.insert(
+                "proof".to_string(),
+                skip_tier(listener, "proof", Phase::Proof, reason),
+            );
+        } else {
+            listener.event(Event::PhaseStarted(Phase::Proof));
+            listener.say("proof tier:");
+            let tier = match tiers::proof_plan(&src.join(MONOREPO)) {
+                Ok(plans) => {
+                    Tier::from_outcome(&tiers::run_plans(Phase::Proof, &plans, &logs, listener))
+                }
+                Err(error) => {
+                    listener.error(&error);
+                    Tier::failed(&error.to_string())
+                }
+            };
+            let passed = tier.status == "passed";
+            if !passed {
+                failed_tiers.push("proof");
+            }
+            listener.event(Event::PhaseFinished(Phase::Proof, PhaseOutcome::of(passed)));
+            tier_results.insert("proof".to_string(), tier);
+        }
     }
 
     // The netns tier: the listed integration scripts in the zl-zpr
@@ -1174,12 +1246,10 @@ fn build_and_test(inputs: &BuildInputs) -> Result<bool> {
         };
         match runner {
             Err(reason) => {
-                listener.say(format!("netns tier: skipped ({reason})"));
-                listener.event(Event::PhaseFinished(
-                    Phase::Netns,
-                    PhaseOutcome::Skipped(reason.clone()),
-                ));
-                tier_results.insert("netns".to_string(), Tier::skipped(&reason));
+                tier_results.insert(
+                    "netns".to_string(),
+                    skip_tier(listener, "netns", Phase::Netns, &reason),
+                );
             }
             Ok(runner) => {
                 listener.event(Event::PhaseStarted(Phase::Netns));
@@ -1209,15 +1279,7 @@ fn build_and_test(inputs: &BuildInputs) -> Result<bool> {
                         listener.error(&error);
                         listener.event(Event::PhaseFinished(Phase::Netns, PhaseOutcome::Failed));
                         failed_tiers.push("netns");
-                        tier_results.insert(
-                            "netns".to_string(),
-                            Tier {
-                                status: "failed".to_string(),
-                                reason: Some(error.to_string()),
-                                repos: BTreeMap::new(),
-                                privilege: None,
-                            },
-                        );
+                        tier_results.insert("netns".to_string(), Tier::failed(&error.to_string()));
                     }
                     Ok(plan) => {
                         let outcome = tiers::run_netns(&plan, &logs, listener);
@@ -1254,12 +1316,10 @@ fn build_and_test(inputs: &BuildInputs) -> Result<bool> {
     if failure.is_none() && inputs.selection.contains("docker") {
         match &inputs.docker_skip {
             Some(reason) => {
-                listener.say(format!("docker tier: skipped ({reason})"));
-                listener.event(Event::PhaseFinished(
-                    Phase::Docker,
-                    PhaseOutcome::Skipped(reason.clone()),
-                ));
-                tier_results.insert("docker".to_string(), Tier::skipped(reason));
+                tier_results.insert(
+                    "docker".to_string(),
+                    skip_tier(listener, "docker", Phase::Docker, reason),
+                );
             }
             None => {
                 listener.event(Event::PhaseStarted(Phase::Docker));
@@ -1533,8 +1593,8 @@ pub fn tag_message(report: &BuildReport) -> Option<String> {
 }
 
 /// The parenthesised detail of one tier's line in the tag message: the
-/// repositories for `unit`, the script count and privilege for `netns`, the
-/// steps in run order for `docker`.
+/// repositories for `unit`, the proven components for `proof`, the script
+/// count and privilege for `netns`, the steps in run order for `docker`.
 fn tier_detail(name: &str, tier: &Tier) -> String {
     match name {
         "netns" => {
@@ -2304,6 +2364,7 @@ mod tests {
             no_tarball,
             selection,
             netns_runner: None,
+            proof_skip: None,
             docker_skip: None,
             valkey: None,
             refused: BTreeMap::new(),
@@ -2765,6 +2826,75 @@ mod tests {
         assert!(text.contains("reason: docker not found"), "{text}");
     }
 
+    /// Runs `--test proof` over the fixture repository with `files` committed
+    /// to it. Returns whether the run passed and the report's proof tier.
+    fn run_proof_tier(files: &[(&str, &str)], skip: Option<&str>) -> (bool, serde_yaml_ng::Value) {
+        let (_tmp, workspace, _sha) = workspace_with_repo();
+        let repo = workspace.join(MONOREPO);
+        for (path, body) in files {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        setup_git(&repo, &["add", "-A"]);
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        let commit = ["commit", "--no-gpg-sign", "--allow-empty", "-m", "proofs"];
+        setup_git(&repo, &[&identity[..], &commit[..]].concat());
+        let mut resolved = fixture_resolved(&workspace);
+        resolved[0].sha = setup_git(&repo, &["rev-parse", "HEAD"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let build_dir = tmp.path().join("t");
+        prepare_build_dir(&build_dir, false, &[&repo]).unwrap();
+
+        let recipes = vec![ok_recipe()];
+        let selection = tiers::Selection::parse(Some("proof")).unwrap();
+        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
+        in_.proof_skip = skip.map(str::to_string);
+        let ok = execute_build(&in_).unwrap();
+        let text =
+            std::fs::read_to_string(build_dir.join("dist").join("zpr-build-report.yaml")).unwrap();
+        (ok, report(&text)["resolved"]["tiers"]["proof"].clone())
+    }
+
+    /// The proof tier runs the listed script from the built commit's
+    /// worktree, and its exit status decides the run.
+    #[test]
+    fn execute_build_runs_the_proof_tier() {
+        const SCRIPT: &str = "visaservice/libeval/verify.sh";
+        // Passes only when run from the root of the worktree.
+        let (ok, tier) =
+            run_proof_tier(&[(SCRIPT, "test -f visaservice/libeval/verify.sh\n")], None);
+        assert!(ok, "{tier:?}");
+        assert_eq!(tier["status"].as_str(), Some("passed"));
+        assert_eq!(tier["repos"]["libeval"].as_str(), Some("passed"));
+
+        let (ok, tier) = run_proof_tier(&[(SCRIPT, "exit 1\n")], None);
+        assert!(!ok, "a proof that does not hold must fail the run");
+        assert_eq!(tier["status"].as_str(), Some("failed"));
+        let entry = tier["repos"]["libeval"].as_str().unwrap();
+        assert!(entry.starts_with("failed at `verify`"), "{entry}");
+    }
+
+    /// A commit without a listed script, or with an unlisted one, fails the
+    /// proof tier; a failed probe skips it with the reason.
+    #[test]
+    fn execute_build_never_reports_missing_proofs_as_passed() {
+        let (ok, tier) = run_proof_tier(&[], None);
+        assert!(!ok);
+        assert_eq!(tier["status"].as_str(), Some("failed"));
+
+        let (ok, tier) = run_proof_tier(&[("core/verify.sh", "exit 0\n")], None);
+        assert!(!ok);
+        assert_eq!(tier["status"].as_str(), Some("failed"));
+        let reason = tier["reason"].as_str().unwrap();
+        assert!(reason.contains("core/verify.sh"), "{reason}");
+
+        let (ok, tier) = run_proof_tier(&[], Some("missing: unzip"));
+        assert!(ok, "a probe skip must not fail the run");
+        assert_eq!(tier["status"].as_str(), Some("skipped"));
+        assert_eq!(tier["reason"].as_str(), Some("missing: unzip"));
+    }
+
     /// The phase events a recorder saw: `PhaseStarted`/`PhaseFinished` and
     /// `Done`, in order, without the step, line and message events.
     fn phase_events(recorder: &Recorder) -> Vec<Event> {
@@ -2911,6 +3041,8 @@ mod tests {
         // A Linux host with every netns prerequisite but no docker at all.
         let probes = tiers::Probes {
             linux: true,
+            x86_64: true,
+            missing_proof_tools: Vec::new(),
             unprivileged_userns: true,
             valkey_server: Some(PathBuf::from("/usr/bin/valkey-server")),
             python3: true,
@@ -3177,6 +3309,7 @@ mod tests {
         let selection = tiers::Selection::parse(None).unwrap();
         let tiers = results(&[
             ("unit", passed()),
+            ("proof", passed()),
             ("netns", passed()),
             ("docker", passed()),
         ]);
@@ -3185,7 +3318,7 @@ mod tests {
         assert!(coverage.notes.is_empty(), "{coverage:?}");
     }
 
-    /// `--test unit` leaves the two end-to-end tiers unselected: each is
+    /// `--test unit` leaves the other tiers unselected: each is
     /// recorded with the request that left it out, and the notes say in
     /// plain words that the integration tests did not run — in tier order.
     #[test]
@@ -3196,6 +3329,10 @@ mod tests {
         assert_eq!(
             coverage.skipped,
             BTreeMap::from([
+                (
+                    "proof".to_string(),
+                    "not selected (--test unit)".to_string()
+                ),
                 (
                     "netns".to_string(),
                     "not selected (--test unit)".to_string()
@@ -3209,19 +3346,20 @@ mod tests {
         assert_eq!(
             coverage.notes,
             vec![
+                "formal proofs did NOT run: not selected (--test unit)",
                 "netns integration tests did NOT run: not selected (--test unit)",
                 "docker end-to-end tests did NOT run: not selected (--test unit)",
             ]
         );
     }
 
-    /// `--test none` is one note, not three: the reader needs the fact, not
-    /// the enumeration. `tests_skipped` still lists every tier.
+    /// `--test none` is one note, not one per tier: the reader needs the
+    /// fact, not the enumeration. `tests_skipped` still lists every tier.
     #[test]
     fn coverage_test_none_is_a_single_note() {
         let selection = tiers::Selection::parse(Some("none")).unwrap();
         let coverage = coverage_summary(&selection, &BTreeMap::new(), false, None, &[]);
-        assert_eq!(coverage.skipped.len(), 3, "{coverage:?}");
+        assert_eq!(coverage.skipped.len(), tiers::known().len(), "{coverage:?}");
         assert_eq!(coverage.skipped["unit"], "not selected (--test none)");
         assert_eq!(coverage.notes, vec!["no tests ran (--test none)"]);
     }
@@ -3233,6 +3371,7 @@ mod tests {
         let selection = tiers::Selection::parse(None).unwrap();
         let tiers = results(&[
             ("unit", passed()),
+            ("proof", passed()),
             ("netns", Tier::skipped("missing: python3, valkey-server")),
             ("docker", passed()),
         ]);
@@ -3261,6 +3400,7 @@ mod tests {
         assert_eq!(
             coverage.notes,
             vec![
+                "formal proofs did NOT run: not selected (--test unit)",
                 "netns integration tests did NOT run: not selected (--test unit)",
                 "docker end-to-end tests did NOT run: not selected (--test unit)",
                 "unit tests FAILED; see tiers.unit.repos",
@@ -3308,7 +3448,7 @@ mod tests {
             coverage.skipped["docker"],
             "not selected (--test unit,netns)"
         );
-        assert_eq!(coverage.notes.len(), 3, "{coverage:?}");
+        assert_eq!(coverage.notes.len(), tiers::known().len(), "{coverage:?}");
     }
 
     /// The netns container note (zipline#93): present iff the fallback ran,
@@ -3319,6 +3459,7 @@ mod tests {
         let selection = tiers::Selection::parse(None).unwrap();
         let tiers = results(&[
             ("unit", passed()),
+            ("proof", passed()),
             ("netns", passed()),
             ("docker", passed()),
         ]);
@@ -3659,6 +3800,7 @@ mod tests {
                 "unit".to_string(),
                 passed_with(&["zl-zpr", "zl-zpr-coredns"]),
             ),
+            ("proof".to_string(), passed_with(&["libeval"])),
             (
                 "netns".to_string(),
                 passed_with(&["a-test.sh", "b-test.sh"]).with_privilege(tiers::Privilege::Userns),
@@ -3686,6 +3828,7 @@ coredns.ref:    39d49be4c019bbfd9bf535af171dbab0b3aa3d45 (zl-zpr-coredns)
 Validated with `zpr-dev build 0123456789abcdef0123456789abcdef01234567 --test all` at 2026-12-07T15:41:26Z
 (no tier skipped; rustc 1.98.1, go 1.27.0, linux x86_64):
   unit:   passed (zl-zpr, zl-zpr-coredns)
+  proof:  passed (libeval)
   netns:  passed (2/2 scripts, privilege: userns)
   docker: passed (dns-demo: stage, deploy, test, teardown)
 
@@ -3771,7 +3914,7 @@ Notes:
         let mut partial = proven_report();
         partial.resolved.tests_requested = "unit".to_string();
         partial.resolved.tiers.retain(|name, _| name == "unit");
-        for tier in ["netns", "docker"] {
+        for tier in ["proof", "netns", "docker"] {
             partial
                 .resolved
                 .tests_skipped
@@ -3897,7 +4040,7 @@ Notes:
         assert!(!dist.join(TAG_MESSAGE_FILE).exists());
         assert!(
             said.contains(
-                &"no tag message: netns integration tests did NOT run: not selected (--test unit)"
+                &"no tag message: formal proofs did NOT run: not selected (--test unit)"
                     .to_string()
             ),
             "{said:?}"

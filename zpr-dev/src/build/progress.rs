@@ -22,16 +22,18 @@ const FAILURE_TAIL_LINES: usize = 40;
 pub enum Phase {
     Build,
     Unit,
+    Proof,
     Netns,
     Docker,
 }
 
 impl Phase {
-    /// The phase of a test tier named as `--test` names it (`unit`, `netns`,
-    /// `docker`); `None` for any other name.
+    /// The phase of a test tier named as `--test` names it (`unit`, `proof`,
+    /// `netns`, `docker`); `None` for any other name.
     pub fn of_tier(tier: &str) -> Option<Phase> {
         match tier {
             "unit" => Some(Phase::Unit),
+            "proof" => Some(Phase::Proof),
             "netns" => Some(Phase::Netns),
             "docker" => Some(Phase::Docker),
             _ => None,
@@ -395,8 +397,9 @@ mod tests {
 
     /// The tier names map to their phases; anything else maps to none.
     #[test]
-    fn phase_of_tier_maps_the_three_tiers() {
+    fn phase_of_tier_maps_every_tier() {
         assert_eq!(Phase::of_tier("unit"), Some(Phase::Unit));
+        assert_eq!(Phase::of_tier("proof"), Some(Phase::Proof));
         assert_eq!(Phase::of_tier("netns"), Some(Phase::Netns));
         assert_eq!(Phase::of_tier("docker"), Some(Phase::Docker));
         assert_eq!(Phase::of_tier("build"), None);
