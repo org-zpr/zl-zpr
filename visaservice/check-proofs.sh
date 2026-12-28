@@ -97,11 +97,13 @@ export RUSTUP_TOOLCHAIN="$VERUS_RUST-x86_64-unknown-linux-gnu"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}/verus
 
 # The build that ships and the test build, which holds the examples: they can
-# differ by `cfg(test)` or `cfg(debug_assertions)`. Passing is not enough: nothing is verified if the crate is
-# no longer set up for Verus. The target comes after all it depends on, so the
-# last result is its own. Cargo repeats the results of what didn't change.
+# differ by `cfg(test)` or `cfg(debug_assertions)`. Passing is not enough: nothing
+# is verified if the crate is no longer set up for Verus. The target comes after
+# all it depends on, so the last result is its own. Cargo doesn't repeat the
+# result of a crate that didn't change, so the crate is always checked afresh.
 for profile in release test; do
   echo "Checking the proofs ($profile build)"
+  cargo clean --quiet --locked --package "$crate" --profile $profile
   if ! run_verus --profile $profile || ! grep 'results::' "$log" | tail -1 | grep -E ' [1-9][0-9]* verified, 0 errors'; then
     cat "$log"
     echo "error: the proofs of $crate do not hold" >&2
@@ -124,14 +126,17 @@ for name in $wrong; do
   cfgs+=(--cfg "pdd_refute=\"$name\"")
 done
 run_verus --profile test -- "${cfgs[@]}" || true
-# The errors there must be, and those there are: what, and where as file:line.
+# The errors there must be, and those there are: what, and where as file:line:column.
 # `runtime_assert` requires its argument to be true, so that is the error of an
-# assertion that doesn't hold. Any other error, such as one of the compiler,
-# says nothing about the example.
+# assertion that doesn't hold, reported where the assertion starts. Any other
+# error, such as one of the compiler or one within the argument, says nothing
+# about the example.
 prefix="error: precondition not satisfied at $(git rev-parse --show-prefix)"
-grep -rnE 'runtime_assert\(.*// must fail: ' src tests | cut -d: -f1,2 | sed "s|^|$prefix|" | sort >"$work/expected"
+find src tests -name '*.rs' -exec awk -v prefix="$prefix" '
+  /runtime_assert\(.*\/\/ must fail: / { print prefix FILENAME ":" FNR ":" index($0, "runtime_assert(") }
+' {} + | sort >"$work/expected"
 awk '/^error/ && !/^error: could not compile/ { what = $0; getline; print what " at " ($1 == "-->" ? $2 : "?") }' "$log" |
-  sed -E 's/:[0-9]+$//' | sort -u >"$work/found"
+  sort -u >"$work/found"
 if ! diff -u "$work/expected" "$work/found"; then
   cat "$log"
   echo "error: the wrong examples were not rejected as they should be (- missing, + unexpected)" >&2
