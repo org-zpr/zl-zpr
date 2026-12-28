@@ -108,7 +108,7 @@ The tiers:
   crate's tests, plus the visa service's Go and script tests against policy
   fixtures compiled by the tree's own `zplc`) and `make test` in CoreDNS.
 - `proof` checks the formal proofs listed in `PROOFS` (`src/build/tiers.rs`),
-  today those of the policy evaluator, `visaservice/libeval/verify.sh`. It
+  today those of `visaservice/libeval` and `visaservice/vs` (their `verify.sh`). It
   needs Linux x86-64, `curl`, `unzip` and `rustup`. The first run downloads
   the pinned verifier and the Rust it runs on.
 - `netns` runs the fourteen `core/integration-test/` scripts against `dist/`.

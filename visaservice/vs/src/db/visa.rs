@@ -1931,6 +1931,38 @@ mod test {
     }
 
     /// A VisaMetadata with non-default values survives a serialize round-trip.
+    /// The contract that verus_specs.rs assumes of [VisaMetadata::new]: each argument lands
+    /// in its own field, and there are no signals.
+    #[test]
+    fn test_visa_metadata_new_contract() {
+        let node: IpAddr = "fd5a:5052::3".parse().unwrap();
+        let path = Some(vec![node]);
+        let pdesc = PacketDesc::new_tcp("fd5a:5052::1", "fd5a:5052::2", 4242, 443).unwrap();
+        let metadata = VisaMetadata::new(
+            node,
+            7,
+            8,
+            "allow".to_string(),
+            Direction::Reverse,
+            path.clone(),
+            &pdesc,
+        );
+        assert_eq!(metadata.requesting_node, node);
+        assert_eq!(metadata.policy_version, 7);
+        assert_eq!(metadata.created_vinst, 8);
+        assert_eq!(metadata.zpl, "allow");
+        assert!(metadata.signal_msgs.is_empty());
+        assert_eq!(metadata.direction, Direction::Reverse);
+        assert_eq!(metadata.path, path);
+        let (got, asked) = (metadata.five_tuple, pdesc.five_tuple);
+        assert_eq!(got.source_addr, asked.source_addr);
+        assert_eq!(got.dest_addr, asked.dest_addr);
+        assert_eq!(got.l3_type, asked.l3_type);
+        assert_eq!(got.l4_protocol, asked.l4_protocol);
+        assert_eq!(got.source_port, asked.source_port);
+        assert_eq!(got.dest_port, asked.dest_port);
+    }
+
     #[test]
     fn test_visa_metadata_round_trip() {
         let node_addr: IpAddr = "fd5a:5052::10".parse().unwrap();

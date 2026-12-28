@@ -16,11 +16,13 @@ use crate::joinpolicy::JPolicy;
 use crate::policy::Policy;
 use crate::route::{Route, RoutePredicate};
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
 use vstd::prelude::*;
 use vstd::string::to_string_from_display_ensures;
+use zpr::packet_info::L3Type;
 use zpr::policy_types::{AttrExp, AttrOp, Scope, ScopeFlag};
-use zpr::vsapi_types::PacketDesc;
+use zpr::vsapi_types::{CommFlag, PacketDesc, VsapiFiveTuple};
 
 verus! {
 
@@ -42,10 +44,36 @@ pub struct ExActor(Actor);
 #[verifier::external_body]
 pub struct ExAttribute(Attribute);
 
-// TRUSTED: opaque; the proofs read a packet only through `protocol`, `source_port` and `dest_port`.
+// TRUSTED: mirrors the Rust definition, which the compiler checks field by field.
+#[verifier::external_type_specification]
+pub struct ExPacketDesc(PacketDesc);
+
+// TRUSTED: mirrors the Rust definition, which the compiler checks field by field.
+#[verifier::external_type_specification]
+pub struct ExVsapiFiveTuple(VsapiFiveTuple);
+
+// TRUSTED: mirrors the Rust definition, which the compiler checks variant by variant.
+#[verifier::external_type_specification]
+pub struct ExCommFlag(CommFlag);
+
+// TRUSTED: opaque; no contract mentions it.
 #[verifier::external_type_specification]
 #[verifier::external_body]
-pub struct ExPacketDesc(PacketDesc);
+pub struct ExL3Type(L3Type);
+
+// TRUSTED: mirrors the Rust definition, which the compiler checks variant by variant.
+#[verifier::external_type_specification]
+pub struct ExIpAddr(IpAddr);
+
+// TRUSTED: opaque; the proofs only tell whether two addresses are the same.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExIpv4Addr(Ipv4Addr);
+
+// TRUSTED: opaque; the proofs only tell whether two addresses are the same.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExIpv6Addr(Ipv6Addr);
 
 // TRUSTED: opaque; the proofs read a time only through `instant`.
 #[verifier::external_type_specification]
@@ -143,16 +171,28 @@ pub uninterp spec fn attr_expires(attr: Attribute) -> int;
 pub uninterp spec fn attr_source(attr: Attribute) -> Seq<char>;
 
 /// The packet's IP protocol number.
-pub uninterp spec fn protocol(request: PacketDesc) -> u8;
+#[verifier::opaque]
+pub open spec fn protocol(request: PacketDesc) -> u8 {
+    request.five_tuple.l4_protocol
+}
 
 /// The packet's source port, or its message type for ICMPv6.
-pub uninterp spec fn source_port(request: PacketDesc) -> u16;
+#[verifier::opaque]
+pub open spec fn source_port(request: PacketDesc) -> u16 {
+    request.five_tuple.source_port
+}
 
 /// The packet's destination port, or its message code for ICMPv6.
-pub uninterp spec fn dest_port(request: PacketDesc) -> u16;
+#[verifier::opaque]
+pub open spec fn dest_port(request: PacketDesc) -> u16 {
+    request.five_tuple.dest_port
+}
 
 /// The packet opens a TCP connection, as the requesting node reports it.
-pub uninterp spec fn opening(request: PacketDesc) -> bool;
+#[verifier::opaque]
+pub open spec fn opening(request: PacketDesc) -> bool {
+    request.opening
+}
 
 /// A time as a number that grows as time passes.
 pub uninterp spec fn instant(time: SystemTime) -> int;

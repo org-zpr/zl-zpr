@@ -102,15 +102,16 @@ cargo build --workspace --locked
 make test
 ```
 
-After a change in `visaservice/libeval`, also check its proofs (Linux x86-64
-only):
+After a change in `visaservice/libeval` or `visaservice/vs`, also check the
+proofs (Linux x86-64 only):
 
 ```bash
 visaservice/libeval/verify.sh
+visaservice/vs/verify.sh
 ```
 
-It checks that the assumptions behind the proofs are the ones listed in
-`trusted.txt`, checks the contracts written on the evaluator's functions with
+Each checks that the assumptions behind the proofs are the ones listed in
+`trusted.txt`, checks the contracts written on the crate's functions with
 [Verus](https://github.com/verus-lang/verus), then checks that Verus rejects
 each deliberately wrong example (`pdd_refute` in the sources). A change to
 `trusted.txt` changes what the proofs take on trust, so review it as such; the
@@ -119,8 +120,9 @@ downloads the pinned Verus release and installs the Rust version it runs on,
 which is not the one in `rust-toolchain.toml`. If a proof fails, either the
 change breaks a contract or the proof needs a new hint. A contract or an
 assumption changes only with the operator's approval; the rules are in
-`visaservice/libeval/AGENTS.md`. To move to another Verus release, change the versions at the top
-of the script and `vstd` in `visaservice/libeval/Cargo.toml` together.
+`visaservice/libeval/AGENTS.md`. To move to another Verus release, change the
+versions at the top of `visaservice/check-proofs.sh` and `vstd` in the `Cargo.toml` of `visaservice/libeval` and `visaservice/vs`
+together.
 
 ### Component make targets
 
@@ -175,7 +177,7 @@ own run and must be shown green. Its jobs:
 | `dashboard` | `go test` and `make build` in `visaservice/zpr-dashboard` |
 | `integration` | every top-level `core/integration-test/*-test.sh`, one runner per script, against debug binaries built once by `integration-build` (and a security-testing `ph` for `a2a-pubkey-test.sh`). The list comes from the glob, so a new script runs without a workflow change |
 | `zpr-dev` | `cargo test -p zpr-dev` |
-| `proof` | `visaservice/libeval/verify.sh`: the Verus proofs of the policy evaluator |
+| `proof` | `visaservice/libeval/verify.sh` and `visaservice/vs/verify.sh`: the Verus proofs of the policy evaluator and of the visas the visa service builds |
 
 `.github/workflows/release.yml` runs on a pushed `v<major>.<minor>.<patch>`
 tag: it builds `zplc` and `zpdump` for `x86_64-unknown-linux-gnu` and publishes
@@ -403,7 +405,7 @@ zpr-dev --dry-run build                      # resolve and print the plan only
 | Tier | What runs | Prerequisites | Probe-gated |
 |---|---|---|---|
 | `unit` | the root `make test` in this repository's worktree, and `make test` in CoreDNS | none beyond the build | no |
-| `proof` | the formal proofs: each script listed in `PROOFS` in `zpr-dev/src/build/tiers.rs`, today `visaservice/libeval/verify.sh` | Linux x86-64, `curl`, `unzip`, `rustup`; network access on the first run, to download the pinned verifier | yes |
+| `proof` | the formal proofs: each script listed in `PROOFS` in `zpr-dev/src/build/tiers.rs`, today `visaservice/libeval/verify.sh` and `visaservice/vs/verify.sh` | Linux x86-64, `curl`, `unzip`, `rustup`; network access on the first run, to download the pinned verifier | yes |
 | `netns` | the eighteen `core/integration-test/` scripts listed in `zpr-dev/src/build/tiers.rs`, against `dist/` binaries | Linux, and either (unprivileged user namespaces, `valkey-server`, `python3`, nftables NAT in a user namespace) or a reachable Docker daemon; also `io_uring`, which `zode-ping-test.sh` requires and which the runner does not probe | yes |
 | `docker` | `demo/dns-demo` deploy + `test-dns.sh` + `docker compose down -v` | `docker`, `docker compose` | yes |
 

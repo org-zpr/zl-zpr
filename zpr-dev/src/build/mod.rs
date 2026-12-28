@@ -2861,14 +2861,17 @@ mod tests {
     #[test]
     fn execute_build_runs_the_proof_tier() {
         const SCRIPT: &str = "visaservice/libeval/verify.sh";
+        const OTHER: (&str, &str) = ("visaservice/vs/verify.sh", "exit 0\n");
         // Passes only when run from the root of the worktree.
-        let (ok, tier) =
-            run_proof_tier(&[(SCRIPT, "test -f visaservice/libeval/verify.sh\n")], None);
+        let (ok, tier) = run_proof_tier(
+            &[(SCRIPT, "test -f visaservice/libeval/verify.sh\n"), OTHER],
+            None,
+        );
         assert!(ok, "{tier:?}");
         assert_eq!(tier["status"].as_str(), Some("passed"));
         assert_eq!(tier["repos"]["libeval"].as_str(), Some("passed"));
 
-        let (ok, tier) = run_proof_tier(&[(SCRIPT, "exit 1\n")], None);
+        let (ok, tier) = run_proof_tier(&[(SCRIPT, "exit 1\n"), OTHER], None);
         assert!(!ok, "a proof that does not hold must fail the run");
         assert_eq!(tier["status"].as_str(), Some("failed"));
         let entry = tier["repos"]["libeval"].as_str().unwrap();

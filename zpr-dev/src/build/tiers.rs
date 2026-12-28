@@ -707,6 +707,11 @@ const PROOFS: &[Proof] = &[
         name: "libeval",
         script: "visaservice/libeval/verify.sh",
     },
+    // The contents of a visa (`build_visa`).
+    Proof {
+        name: "vs",
+        script: "visaservice/vs/verify.sh",
+    },
 ];
 
 /// The file name every proof script has, which is how [`proof_plan`] finds

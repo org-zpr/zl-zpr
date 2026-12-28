@@ -21,16 +21,22 @@ use crate::visa_policy::{
 };
 
 use libeval::actor::Actor;
+use libeval::eval::{IPV6_ICMP, TCP, UDP};
 use libeval::eval_result::{Direction, Hit};
 use libeval::policy::Policy;
 use libeval::route::{LinkId, NodeId, Route};
-use zpr::vsapi_types::vsapi_ip_number as ip_proto;
 use zpr::vsapi_types::{
     CommFlag, DockPep, DockPepType, EndpointT, FwdPep, FwdPepStyle, IcmpPep, KeySet, PacketDesc,
     TcpUdpPep, Visa, VisaType, VsapiFiveTuple,
 };
 
 use tracing::info;
+use vstd::prelude::*;
+
+#[cfg(verus_only)]
+use crate::verus_specs::*;
+#[cfg(verus_only)]
+use libeval::verus_specs::{dest_port, protocol, source_port};
 
 /// Why [VisaMgr::check_commit_overlap] refuses a visa: an operation that can invalidate it
 /// overlapped its request ([crate::journal::mark]).
@@ -120,10 +126,14 @@ impl GrantHorizons {
     }
 }
 
+verus! {
+
 pub struct VisaWithMetadata {
     pub visa: Visa,
     pub metadata: db::VisaMetadata,
 }
+
+} // verus!
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VCtx {
@@ -131,6 +141,8 @@ enum VCtx {
     Intermediary,
     Egress,
 }
+
+verus! {
 
 /// Build the visa `visa_id` for `pdesc` as `hit` allows it, requested by `requesting_node`,
 /// with its metadata: its dock PEP (any client port for a bidirectional flow), `path`, the
@@ -144,63 +156,101 @@ fn build_visa(
     pdesc: &PacketDesc,
     hit: &Hit,
     path: Option<Vec<IpAddr>>,
-    source_zpl: impl Into<String>,
+    source_zpl: String,
     policy_version: u64,
     vinst: u64,
     expiration_time: SystemTime,
-) -> Result<VisaWithMetadata, ServiceError> {
-    let (source_port, dest_port) = match pdesc.five_tuple.l4_protocol {
-        ip_proto::TCP | ip_proto::UDP => {
-            if pdesc.comm_flags == CommFlag::BiDirectional {
-                match hit.direction {
-                    Direction::Forward => {
-                        // client->server, allow any source port.
-                        (0, pdesc.five_tuple.dest_port)
-                    }
-                    Direction::Reverse => {
-                        // server->client, allow any dest port.
-                        (pdesc.five_tuple.source_port, 0)
-                    }
-                }
-            } else {
-                // unidirectional, exact ports.
-                // TODO: What is ReRequest flag?
-                (pdesc.five_tuple.source_port, pdesc.five_tuple.dest_port)
-            }
-        }
-        ip_proto::IPV6_ICMP => {
-            // icmp type/code in ports
-            (pdesc.five_tuple.source_port, pdesc.five_tuple.dest_port)
-        }
-        _ => {
-            return Err(ServiceError::Internal(format!(
-                "unsupported protocol for visa: {}",
-                pdesc.five_tuple.l4_protocol
-            )));
-        }
+) -> (result: Result<VisaWithMetadata, ServiceError>)
+    ensures
+        // A visa is built exactly for the packets a visa can express.
+        result is Ok == expressible(*pdesc, hit.direction),
+        // The visa grants the packet in the hit's direction, between its two addresses, and no more.
+        result matches Ok(built) ==> {
+            &&& built.visa.dock_pep matches Some(dock)
+            &&& pep_grants(dock.pep, *pdesc, hit.direction)
+            &&& dock.source_addr == pdesc.five_tuple.source_addr
+            &&& dock.dest_addr == pdesc.five_tuple.dest_addr
+            &&& dock.session_key == session_key
+        },
+        // It has the id and the expiry it was given, and no hops: those are set for each node.
+        result matches Ok(built) ==> {
+            &&& built.visa.issuer_id == visa_id
+            &&& built.visa.expires == expiration_time
+            &&& built.visa.visa_type is Full
+            &&& built.visa.fwd_pep is None
+            &&& built.visa.prev_hop is None
+            &&& built.visa.cons is None
+        },
+        // Its record says who asked, for which packet and role, over which path, and what policy allowed it.
+        result matches Ok(built) ==> {
+            &&& built.metadata.requesting_node == *requesting_node
+            &&& built.metadata.five_tuple == pdesc.five_tuple
+            &&& built.metadata.direction == hit.direction
+            &&& built.metadata.path == path
+            &&& built.metadata.zpl == source_zpl
+            &&& built.metadata.policy_version == policy_version
+            &&& built.metadata.created_vinst == vinst
+        },
+        // Its record holds the hit's signal, if there is one.
+        result matches Ok(built) ==> match hit.signal {
+            Some(signal) => built.metadata.signal_msgs@.len() == 1
+                && built.metadata.signal_msgs@[0]@ == signal.message@,
+            None => built.metadata.signal_msgs@.len() == 0,
+        },
+{
+    proof {
+        reveal(protocol);
+        reveal(source_port);
+        reveal(dest_port);
+    }
+    let (from, to) = (pdesc.five_tuple.source_port, pdesc.five_tuple.dest_port);
+    let number = pdesc.five_tuple.l4_protocol;
+    // In a visa 0 is any port, or any ICMPv6 type. So the server's port and the type
+    // can't be 0: the visa would grant more than policy matched.
+    let server_port = match hit.direction {
+        Direction::Forward => to,
+        Direction::Reverse => from,
     };
-
-    let pep = match pdesc.five_tuple.l4_protocol {
-        ip_proto::TCP => DockPepType::TCP(TcpUdpPep::new(
-            source_port,
-            dest_port,
-            ep_from_dir(&hit.direction),
-        )),
-        ip_proto::UDP => DockPepType::UDP(TcpUdpPep::new(
-            source_port,
-            dest_port,
-            ep_from_dir(&hit.direction),
-        )),
-        ip_proto::IPV6_ICMP => DockPepType::ICMP(IcmpPep::new(source_port as u8, dest_port as u8)),
-
-        _ => unreachable!(), // already handled above
+    let is_ipv6 = matches!(pdesc.five_tuple.source_addr, IpAddr::V6(_))
+        && matches!(pdesc.five_tuple.dest_addr, IpAddr::V6(_));
+    let pep = if (number == TCP || number == UDP) && server_port != 0 {
+        let any_client = matches!(pdesc.comm_flags, CommFlag::BiDirectional);
+        // The sender is the client of a request, and the server of a reply. Only the
+        // client's port may be left open (0): a bidirectional flow always does, a one-way
+        // flow keeps the packet's own ports.
+        // TODO: What is ReRequest flag?
+        let ports = match hit.direction {
+            Direction::Forward => TcpUdpPep {
+                source_port: if any_client { 0 } else { from },
+                dest_port: to,
+                endpoint: EndpointT::Client,
+            },
+            Direction::Reverse => TcpUdpPep {
+                source_port: from,
+                dest_port: if any_client { 0 } else { to },
+                endpoint: EndpointT::Server,
+            },
+        };
+        if number == TCP {
+            DockPepType::TCP(ports)
+        } else {
+            DockPepType::UDP(ports)
+        }
+    } else if number == IPV6_ICMP && is_ipv6 && from != 0 && from <= 0xff && to <= 0xff {
+        // icmp type/code in ports
+        DockPepType::ICMP(IcmpPep {
+            icmp_type: from as u8,
+            icmp_code: to as u8,
+        })
+    } else {
+        return Err(unsupported_packet(pdesc));
     };
 
     let mut metadata = db::VisaMetadata::new(
-        requesting_node.clone(),
+        *requesting_node,
         policy_version,
         vinst,
-        source_zpl.into(),
+        source_zpl,
         hit.direction,
         path,
         pdesc,
@@ -209,19 +259,17 @@ fn build_visa(
         metadata.signal_msgs.push(sig.message.clone());
     }
 
-    let pep = DockPep {
-        pep,
-        source_addr: pdesc.five_tuple.source_addr.clone(),
-        dest_addr: pdesc.five_tuple.dest_addr.clone(),
-        session_key,
-    };
-
     let visa = Visa {
         issuer_id: visa_id,
         config: 0,
         expires: expiration_time,
         visa_type: VisaType::Full,
-        dock_pep: Some(pep),
+        dock_pep: Some(DockPep {
+            pep,
+            source_addr: pdesc.five_tuple.source_addr,
+            dest_addr: pdesc.five_tuple.dest_addr,
+            session_key,
+        }),
         fwd_pep: None,
         cons: None,
         // Per node: set when the visa is actualized for each node on its path
@@ -229,8 +277,20 @@ fn build_visa(
         prev_hop: None,
     };
 
-    Ok(VisaWithMetadata::new(visa, metadata))
+    Ok(VisaWithMetadata { visa, metadata })
 }
+
+/// The error for a packet no visa can express.
+// TRUSTED: formats a message; the contract promises nothing about it.
+#[verifier::external_body]
+fn unsupported_packet(pdesc: &PacketDesc) -> ServiceError {
+    ServiceError::Internal(format!(
+        "unsupported packet for visa: {}",
+        crate::packet::describe_five_tuple(&pdesc.five_tuple)
+    ))
+}
+
+} // verus!
 
 /// Outcome of re-checking an existing visa against a newer policy snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,12 +446,6 @@ pub(crate) fn dock_pep_matches_five_tuple(visa: &Visa, ft: &VsapiFiveTuple) -> b
             tpep.dest_port == ft.dest_port && tpep.source_port == ft.source_port
         }
         _ => false,
-    }
-}
-
-impl VisaWithMetadata {
-    pub fn new(visa: Visa, metadata: db::VisaMetadata) -> Self {
-        VisaWithMetadata { visa, metadata }
     }
 }
 
@@ -594,7 +648,7 @@ impl VisaMgr {
             &pkt_data,
             &Hit::new_no_signal(0, direction),
             Some(path),
-            BOOTSTRAP_VISA_ZPL,
+            BOOTSTRAP_VISA_ZPL.to_string(),
             policy.get_version().unwrap_or(0),
             policy.vinst(),
             SystemTime::now() + BOOTSTRAP_VISA_LIFETIME,
@@ -642,7 +696,7 @@ impl VisaMgr {
             pdesc,
             hit,
             path,
-            source_zpl,
+            source_zpl.into(),
             policy_version,
             vinst,
             expiration_time,
@@ -1482,16 +1536,6 @@ async fn a2a_dh_pubkey_bytes(asm: &Assembly, addr: &IpAddr) -> Result<Vec<u8>, S
     }
 }
 
-fn ep_from_dir(dir: &Direction) -> EndpointT {
-    match dir {
-        // Matched forward direction: client to server.
-        Direction::Forward => EndpointT::Client,
-
-        // Matched reverse direction: server to client.
-        Direction::Reverse => EndpointT::Server,
-    }
-}
-
 fn to_forwarding_visa(mut visa: Visa, fwd_pep: FwdPep) -> Visa {
     visa.visa_type = VisaType::ForwardOnly;
     visa.dock_pep = None;
@@ -1511,6 +1555,205 @@ fn prev_hop_in_path<'a>(path: &'a [IpAddr], target_node: &IpAddr) -> Option<&'a 
 fn next_hop_in_path<'a>(path: &'a [IpAddr], target_node: &IpAddr) -> Option<&'a IpAddr> {
     let pos = path.iter().position(|n| n == target_node)?;
     path.get(pos + 1)
+}
+
+/// Concrete answers of [build_visa]. The verifier derives each one from the function's contract alone, and `cargo test`
+/// checks the real code gives it.
+#[cfg(test)]
+mod spots {
+    use super::*;
+    use vstd::pervasive::runtime_assert;
+    use zpr::packet_info::L3Type;
+
+    verus! {
+
+    // TRUSTED: test fixture; a constant.
+    #[verifier::external_body]
+    fn address() -> (addr: IpAddr)
+        ensures addr is V6,
+    {
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    }
+
+    // TRUSTED: test fixture; a constant.
+    #[verifier::external_body]
+    fn ipv4_address() -> (addr: IpAddr)
+        ensures addr is V4,
+    {
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    }
+
+    // TRUSTED: test fixture; no keys, and the contract states nothing about them.
+    #[verifier::external_body]
+    fn no_keys() -> KeySet {
+        KeySet::default()
+    }
+
+    // TRUSTED: test fixture; it fills in the fields its contract states.
+    #[verifier::external_body]
+    fn packet(number: u8, from: u16, to: u16, flag: CommFlag) -> (request: PacketDesc)
+        ensures
+            protocol(request) == number, source_port(request) == from, dest_port(request) == to,
+            request.comm_flags == flag, request.five_tuple.source_addr is V6, request.five_tuple.dest_addr is V6,
+    {
+        PacketDesc {
+            five_tuple: VsapiFiveTuple::new(L3Type::Ipv6, address(), address(), number, from, to),
+            comm_flags: flag,
+            opening: false,
+        }
+    }
+
+    /// What the visa for `request`, matched in direction `direction`, grants; `None` if there is no visa.
+    fn grant(request: &PacketDesc, direction: Direction) -> (pep: Option<DockPepType>)
+        ensures
+            pep is Some == expressible(*request, direction),
+            pep matches Some(granted) ==> pep_grants(granted, *request, direction),
+    {
+        let hit = Hit { match_idx: 0, direction, signal: None, route_predicate: None, route: None };
+        match build_visa(1, no_keys(), &address(), request, &hit, None, String::new(), 1, 1, SystemTime::now()) {
+            Ok(built) => match built.visa.dock_pep {
+                Some(dock) => Some(dock.pep),
+                None => None,
+            },
+            Err(_) => None,
+        }
+    }
+
+    /// pdd_spot: a request to port 443 gets a visa for port 443 from any client port, sent by the client.
+    #[test]
+    fn spot_request_opens_client_port() {
+        let request = packet(TCP, 4242, 443, CommFlag::BiDirectional);
+        match grant(&request, Direction::Forward) {
+            Some(DockPepType::TCP(ports)) => {
+                runtime_assert(ports.source_port == 0);
+                runtime_assert(ports.dest_port == 443);
+                runtime_assert(matches!(ports.endpoint, EndpointT::Client));
+            },
+            _ => runtime_assert(false),
+        }
+    }
+
+    /// pdd_refute: a request's visa doesn't open every port of the server.
+    #[cfg(pdd_refute = "request_opens_server_port")]
+    #[test]
+    fn refute_request_opens_server_port() {
+        let request = packet(TCP, 4242, 443, CommFlag::BiDirectional);
+        match grant(&request, Direction::Forward) {
+            Some(DockPepType::TCP(ports)) => {
+                runtime_assert(ports.dest_port == 0); // must fail: request_opens_server_port
+            },
+            _ => runtime_assert(false),
+        }
+    }
+
+    /// pdd_spot: a reply from port 443 gets a visa from port 443 to any client port, sent by the server.
+    #[test]
+    fn spot_reply_opens_client_port() {
+        let request = packet(TCP, 443, 4242, CommFlag::BiDirectional);
+        match grant(&request, Direction::Reverse) {
+            Some(DockPepType::TCP(ports)) => {
+                runtime_assert(ports.source_port == 443);
+                runtime_assert(ports.dest_port == 0);
+                runtime_assert(matches!(ports.endpoint, EndpointT::Server));
+            },
+            _ => runtime_assert(false),
+        }
+    }
+
+    /// pdd_refute: a reply's visa doesn't let the server send requests.
+    #[cfg(pdd_refute = "reply_sent_as_client")]
+    #[test]
+    fn refute_reply_sent_as_client() {
+        let request = packet(TCP, 443, 4242, CommFlag::BiDirectional);
+        match grant(&request, Direction::Reverse) {
+            Some(DockPepType::TCP(ports)) => {
+                runtime_assert(matches!(ports.endpoint, EndpointT::Client)); // must fail: reply_sent_as_client
+            },
+            _ => runtime_assert(false),
+        }
+    }
+
+    /// pdd_spot: a visa for a one-way flow has the packet's exact ports.
+    #[test]
+    fn spot_one_way_keeps_both_ports() {
+        let request = packet(TCP, 4242, 443, CommFlag::UniDirectional);
+        match grant(&request, Direction::Forward) {
+            Some(DockPepType::TCP(ports)) => {
+                runtime_assert(ports.source_port == 4242);
+                runtime_assert(ports.dest_port == 443);
+            },
+            _ => runtime_assert(false),
+        }
+    }
+
+    /// pdd_refute: a one-way flow's visa doesn't open the client's port.
+    #[cfg(pdd_refute = "one_way_opens_client_port")]
+    #[test]
+    fn refute_one_way_opens_client_port() {
+        let request = packet(TCP, 4242, 443, CommFlag::UniDirectional);
+        match grant(&request, Direction::Forward) {
+            Some(DockPepType::TCP(ports)) => {
+                runtime_assert(ports.source_port == 0); // must fail: one_way_opens_client_port
+            },
+            _ => runtime_assert(false),
+        }
+    }
+
+    /// pdd_spot: an ICMPv6 type and code of one byte each get a visa. A larger one gets none, as does ICMPv4.
+    #[test]
+    fn spot_only_expressible_packets_get_a_visa() {
+        let largest = packet(IPV6_ICMP, 255, 255, CommFlag::UniDirectional);
+        runtime_assert(grant(&largest, Direction::Forward).is_some());
+        let large_type = packet(IPV6_ICMP, 256, 0, CommFlag::UniDirectional);
+        runtime_assert(grant(&large_type, Direction::Forward).is_none());
+        let large_code = packet(IPV6_ICMP, 128, 256, CommFlag::UniDirectional);
+        runtime_assert(grant(&large_code, Direction::Forward).is_none());
+        let icmp_v4 = packet(1, 8, 0, CommFlag::UniDirectional);
+        runtime_assert(grant(&icmp_v4, Direction::Forward).is_none());
+    }
+
+    /// pdd_spot: a packet to or from server port 0 gets no visa, since 0 in a visa is any port. Port 0 of the client is
+    /// no problem.
+    #[test]
+    fn spot_server_port_zero_gets_no_visa() {
+        let request = packet(TCP, 4242, 0, CommFlag::BiDirectional);
+        runtime_assert(grant(&request, Direction::Forward).is_none());
+        let reply = packet(UDP, 0, 4242, CommFlag::BiDirectional);
+        runtime_assert(grant(&reply, Direction::Reverse).is_none());
+        let from_any_client = packet(TCP, 0, 443, CommFlag::BiDirectional);
+        runtime_assert(grant(&from_any_client, Direction::Forward).is_some());
+    }
+
+    /// pdd_refute: server port 0 gets no visa for UDP either.
+    #[cfg(pdd_refute = "server_port_zero_granted")]
+    #[test]
+    fn refute_server_port_zero_granted() {
+        let request = packet(UDP, 4242, 0, CommFlag::BiDirectional);
+        runtime_assert(grant(&request, Direction::Forward).is_some()); // must fail: server_port_zero_granted
+    }
+
+    /// pdd_spot: ICMPv6 type 0 gets no visa, and neither does ICMPv6 between IPv4 addresses.
+    #[test]
+    fn spot_icmp_needs_a_type_and_ipv6() {
+        let no_type = packet(IPV6_ICMP, 0, 0, CommFlag::UniDirectional);
+        runtime_assert(grant(&no_type, Direction::Forward).is_none());
+        // The contract is about the protocol, which the changed addresses leave alone.
+        proof { reveal(protocol); }
+        let mut over_ipv4 = packet(IPV6_ICMP, 128, 0, CommFlag::UniDirectional);
+        over_ipv4.five_tuple.source_addr = ipv4_address();
+        over_ipv4.five_tuple.dest_addr = ipv4_address();
+        runtime_assert(grant(&over_ipv4, Direction::Forward).is_none());
+    }
+
+    /// pdd_refute: an ICMPv6 code isn't cut to one byte.
+    #[cfg(pdd_refute = "icmp_code_cut")]
+    #[test]
+    fn refute_icmp_code_cut() {
+        let large_code = packet(IPV6_ICMP, 128, 256, CommFlag::UniDirectional);
+        runtime_assert(grant(&large_code, Direction::Forward).is_some()); // must fail: icmp_code_cut
+    }
+
+    } // verus!
 }
 
 #[cfg(test)]
