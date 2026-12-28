@@ -34,7 +34,7 @@ root=$(git rev-parse --show-toplevel)
 # nothing elsewhere. Reads the text of the sources, so the order of attributes
 # and the first line of an item matter, but line numbers don't.
 list_trusted() {
-  grep -rlZ --include='*.rs' -e 'verus[[:space:]]*!' src tests | LC_ALL=C sort -z | xargs -0 awk '
+  grep -rlZ --include='*.rs' -e 'verus[[:space:]]*!' src | LC_ALL=C sort -z | xargs -0 awk '
     FNR == 1 { attrs = "" }
     { sub(/^[ \t]+/, "") }
     /^\/\// || /^$/ { next }
@@ -54,6 +54,12 @@ if [ "${*: -1}" = --list-trusted ]; then
   exit
 fi
 target=("$@")
+
+# Integration tests are targets of their own, which nothing here checks.
+if grep -rlE 'verus[[:space:]]*!' tests; then
+  echo "error: proofs and examples belong in src, not in tests" >&2
+  exit 1
+fi
 
 echo "Checking the list of assumptions"
 if ! diff -u trusted.txt <(list_trusted); then
@@ -113,8 +119,8 @@ done
 
 echo "Checking that the wrong examples are rejected"
 # The names of the wrong examples, and those that mark an assertion.
-wrong=$(grep -rhoE 'cfg\(pdd_refute = "[^"]*"' src tests | cut -d'"' -f2 | sort)
-marked=$(grep -rhoE 'runtime_assert\(.*// must fail: .*' src tests | sed 's/.*: //' | sort)
+wrong=$(grep -rhoE 'cfg\(pdd_refute = "[^"]*"' src | cut -d'"' -f2 | sort)
+marked=$(grep -rhoE 'runtime_assert\(.*// must fail: .*' src | sed 's/.*: //' | sort)
 if [ -z "$wrong" ] || [ "$wrong" != "$marked" ]; then
   echo "error: each wrong example needs one assertion marked '// must fail: <name>'" >&2
   diff <(echo "$wrong") <(echo "$marked") >&2 || true
@@ -132,7 +138,7 @@ run_verus --profile test -- "${cfgs[@]}" || true
 # error, such as one of the compiler or one within the argument, says nothing
 # about the example.
 prefix="error: precondition not satisfied at $(git rev-parse --show-prefix)"
-find src tests -name '*.rs' -exec awk -v prefix="$prefix" '
+find src -name '*.rs' -exec awk -v prefix="$prefix" '
   /runtime_assert\(.*\/\/ must fail: / { print prefix FILENAME ":" FNR ":" index($0, "runtime_assert(") }
 ' {} + | sort >"$work/expected"
 awk '/^error/ && !/^error: could not compile/ { what = $0; getline; print what " at " ($1 == "-->" ? $2 : "?") }' "$log" |

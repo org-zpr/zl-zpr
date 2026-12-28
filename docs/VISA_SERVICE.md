@@ -561,8 +561,10 @@ A TCP or UDP visa has a **role**, stored in the visa as the end of the flow its
 source is: the client (a request visa) or the server (a reply visa). A request
 visa names the service's port as destination and leaves the source port open; a
 reply visa names the service's port as source and leaves the destination port
-open. A `unidirectional_request` gets both ports exact, so the open port does
-not tell the role. An ICMP visa has no role: it names the exact type and code.
+open. A `unidirectional_request` gets the packet's own ports, so the open port
+does not tell the role. An ICMP visa has no role: it names the packet's type and
+code. In every visa 0 is any port or code; `build_visa` lists the packets that
+get none for it (see "What is proven").
 The receiving Zode enforces the role ([ZDP.md](ZDP.md), "Delivery").
 
 `visareq_worker` enumerates the outcomes: an actor missing or disconnected; no
