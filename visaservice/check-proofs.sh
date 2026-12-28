@@ -56,8 +56,10 @@ fi
 target=("$@")
 
 # These are targets of their own, which nothing here checks.
-if grep -rlsE 'verus[[:space:]]*!' tests src/bin; then
-  echo "error: nothing checks proofs and examples in tests or src/bin" >&2
+# The output tells, not the exit status: that is an error if a folder is missing.
+unchecked=$(grep -rlsE 'verus[[:space:]]*!' tests src/bin || true)
+if [ -n "$unchecked" ]; then
+  echo "error: nothing checks proofs and examples in tests or src/bin:" $unchecked >&2
   exit 1
 fi
 
