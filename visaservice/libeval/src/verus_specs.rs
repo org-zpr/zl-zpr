@@ -16,7 +16,7 @@ use crate::joinpolicy::JPolicy;
 use crate::policy::Policy;
 use crate::route::{Route, RoutePredicate};
 use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
 use vstd::prelude::*;
 use vstd::string::to_string_from_display_ensures;
@@ -61,10 +61,19 @@ pub struct ExCommFlag(CommFlag);
 #[verifier::external_body]
 pub struct ExL3Type(L3Type);
 
+// TRUSTED: mirrors the Rust definition, which the compiler checks variant by variant.
+#[verifier::external_type_specification]
+pub struct ExIpAddr(IpAddr);
+
 // TRUSTED: opaque; the proofs only tell whether two addresses are the same.
 #[verifier::external_type_specification]
 #[verifier::external_body]
-pub struct ExIpAddr(IpAddr);
+pub struct ExIpv4Addr(Ipv4Addr);
+
+// TRUSTED: opaque; the proofs only tell whether two addresses are the same.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExIpv6Addr(Ipv6Addr);
 
 // TRUSTED: opaque; the proofs read a time only through `instant`.
 #[verifier::external_type_specification]

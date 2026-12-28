@@ -11,7 +11,8 @@ src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExVisa(V
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExVisaMetadata(VisaMetadata);
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExVisaType(VisaType);
 src/verus_specs.rs: pub assume_specification[ VisaMetadata::new ](
-src/visa_mgr.rs: #[verifier::external_body] fn address() -> IpAddr {
+src/visa_mgr.rs: #[verifier::external_body] fn address() -> (addr: IpAddr)
+src/visa_mgr.rs: #[verifier::external_body] fn ipv4_address() -> (addr: IpAddr)
 src/visa_mgr.rs: #[verifier::external_body] fn no_keys() -> KeySet {
 src/visa_mgr.rs: #[verifier::external_body] fn packet(number: u8, from: u16, to: u16, flag: CommFlag) -> (request: PacketDesc)
 src/visa_mgr.rs: #[verifier::external_body] fn unsupported_packet(pdesc: &PacketDesc) -> ServiceError {

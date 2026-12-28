@@ -90,11 +90,22 @@ pub assume_specification[ VisaMetadata::new ](
 
 // ---- What a visa grants ----
 
-/// A visa can be built for the packet: TCP, UDP, or ICMPv6 with a type and a code of one byte each.
-pub open spec fn expressible(request: PacketDesc) -> bool {
-    ||| protocol(request) == libeval::eval::TCP
-    ||| protocol(request) == libeval::eval::UDP
-    ||| protocol(request) == libeval::eval::IPV6_ICMP && source_port(request) <= 0xff && dest_port(request) <= 0xff
+/// The server's port in a TCP or UDP packet: where a request goes, or where a reply comes from.
+pub open spec fn server_port(request: PacketDesc, dir: Direction) -> u16 {
+    if dir is Forward { dest_port(request) } else { source_port(request) }
+}
+
+/// A visa can grant just this packet's service: TCP or UDP with a server port, or ICMPv6 between IPv6 addresses with a
+/// type, and with a type and a code of one byte each. In a visa 0 is any port, or any type, so neither can be 0.
+pub open spec fn expressible(request: PacketDesc, dir: Direction) -> bool {
+    if protocol(request) == libeval::eval::TCP || protocol(request) == libeval::eval::UDP {
+        server_port(request, dir) != 0
+    } else {
+        &&& protocol(request) == libeval::eval::IPV6_ICMP
+        &&& request.five_tuple.source_addr is V6 && request.five_tuple.dest_addr is V6
+        &&& 0 < source_port(request) <= 0xff
+        &&& dest_port(request) <= 0xff
+    }
 }
 
 /// The ports a TCP or UDP visa grants; 0 is any port. The server's port is always the packet's own. The client's is

@@ -31,7 +31,8 @@ src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::externa
 src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExAttribute(Attribute);
 src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExAttributeError(AttributeError);
 src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExEvalError(EvalError);
-src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExIpAddr(IpAddr);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExIpv4Addr(Ipv4Addr);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExIpv6Addr(Ipv6Addr);
 src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExJPolicy(JPolicy);
 src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExL3Type(L3Type);
 src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExPolicy(Policy);
@@ -46,6 +47,7 @@ src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExCommFl
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExDirection(Direction);
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExFinalDeny(FinalDeny);
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExHit(Hit);
+src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExIpAddr(IpAddr);
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExPacketDesc(PacketDesc);
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExPartialEvalResult(PartialEvalResult);
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExScope(Scope);

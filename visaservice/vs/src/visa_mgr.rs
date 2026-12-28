@@ -164,7 +164,7 @@ fn build_visa(
 ) -> (result: Result<VisaWithMetadata, ServiceError>)
     ensures
         // A visa is built exactly for the packets a visa can express.
-        result is Ok == expressible(*pdesc),
+        result is Ok == expressible(*pdesc, hit.direction),
         // The visa grants the packet in the hit's direction, between its two addresses, and no more.
         result matches Ok(built) ==> {
             &&& built.visa.dock_pep matches Some(dock)
@@ -206,7 +206,15 @@ fn build_visa(
     }
     let (from, to) = (pdesc.five_tuple.source_port, pdesc.five_tuple.dest_port);
     let number = pdesc.five_tuple.l4_protocol;
-    let pep = if number == TCP || number == UDP {
+    // In a visa 0 is any port, or any ICMPv6 type. So the server's port and the type
+    // can't be 0: the visa would grant more than policy matched.
+    let server_port = match hit.direction {
+        Direction::Forward => to,
+        Direction::Reverse => from,
+    };
+    let is_ipv6 = matches!(pdesc.five_tuple.source_addr, IpAddr::V6(_))
+        && matches!(pdesc.five_tuple.dest_addr, IpAddr::V6(_));
+    let pep = if (number == TCP || number == UDP) && server_port != 0 {
         let any_client = matches!(pdesc.comm_flags, CommFlag::BiDirectional);
         // The sender is the client of a request, and the server of a reply. Only the
         // client's port may be left open (0), and only for a bidirectional flow.
@@ -228,7 +236,7 @@ fn build_visa(
         } else {
             DockPepType::UDP(ports)
         }
-    } else if number == IPV6_ICMP && from <= 0xff && to <= 0xff {
+    } else if number == IPV6_ICMP && is_ipv6 && from != 0 && from <= 0xff && to <= 0xff {
         // icmp type/code in ports
         DockPepType::ICMP(IcmpPep {
             icmp_type: from as u8,
@@ -1575,10 +1583,20 @@ mod spots {
 
     verus! {
 
-    // TRUSTED: test fixture; any address will do, and the contract states none.
+    // TRUSTED: test fixture; a constant.
     #[verifier::external_body]
-    fn address() -> IpAddr {
+    fn address() -> (addr: IpAddr)
+        ensures addr is V6,
+    {
         IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    }
+
+    // TRUSTED: test fixture; a constant.
+    #[verifier::external_body]
+    fn ipv4_address() -> (addr: IpAddr)
+        ensures addr is V4,
+    {
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
     }
 
     // TRUSTED: test fixture; no keys, and the contract states nothing about them.
@@ -1587,12 +1605,12 @@ mod spots {
         KeySet::default()
     }
 
-    // TRUSTED: test fixture; it fills in the four fields its contract states.
+    // TRUSTED: test fixture; it fills in the fields its contract states.
     #[verifier::external_body]
     fn packet(number: u8, from: u16, to: u16, flag: CommFlag) -> (request: PacketDesc)
         ensures
             protocol(request) == number, source_port(request) == from, dest_port(request) == to,
-            request.comm_flags == flag,
+            request.comm_flags == flag, request.five_tuple.source_addr is V6, request.five_tuple.dest_addr is V6,
     {
         PacketDesc {
             five_tuple: VsapiFiveTuple::new(L3Type::Ipv6, address(), address(), number, from, to),
@@ -1604,7 +1622,7 @@ mod spots {
     /// What the visa for `request`, matched in direction `direction`, grants; `None` if there is no visa.
     fn grant(request: &PacketDesc, direction: Direction) -> (pep: Option<DockPepType>)
         ensures
-            pep is Some == expressible(*request),
+            pep is Some == expressible(*request, direction),
             pep matches Some(granted) ==> pep_grants(granted, *request, direction),
     {
         let hit = Hit { match_idx: 0, direction, signal: None, route_predicate: None, route: None };
@@ -1708,6 +1726,39 @@ mod spots {
         runtime_assert(grant(&large_code, Direction::Forward).is_none());
         let icmp_v4 = packet(1, 8, 0, CommFlag::UniDirectional);
         runtime_assert(grant(&icmp_v4, Direction::Forward).is_none());
+    }
+
+    /// pdd_spot: a packet to or from server port 0 gets no visa, since 0 in a visa is any port. Port 0 of the client is
+    /// no problem.
+    #[test]
+    fn spot_server_port_zero_gets_no_visa() {
+        let request = packet(TCP, 4242, 0, CommFlag::BiDirectional);
+        runtime_assert(grant(&request, Direction::Forward).is_none());
+        let reply = packet(UDP, 0, 4242, CommFlag::BiDirectional);
+        runtime_assert(grant(&reply, Direction::Reverse).is_none());
+        let from_any_client = packet(TCP, 0, 443, CommFlag::BiDirectional);
+        runtime_assert(grant(&from_any_client, Direction::Forward).is_some());
+    }
+
+    /// pdd_refute: server port 0 gets no visa for UDP either.
+    #[cfg(pdd_refute = "server_port_zero_granted")]
+    #[test]
+    fn refute_server_port_zero_granted() {
+        let request = packet(UDP, 4242, 0, CommFlag::BiDirectional);
+        runtime_assert(grant(&request, Direction::Forward).is_some()); // must fail: server_port_zero_granted
+    }
+
+    /// pdd_spot: ICMPv6 type 0 gets no visa, and neither does ICMPv6 between IPv4 addresses.
+    #[test]
+    fn spot_icmp_needs_a_type_and_ipv6() {
+        let no_type = packet(IPV6_ICMP, 0, 0, CommFlag::UniDirectional);
+        runtime_assert(grant(&no_type, Direction::Forward).is_none());
+        // The contract is about the protocol, which the changed addresses leave alone.
+        proof { reveal(protocol); }
+        let mut over_ipv4 = packet(IPV6_ICMP, 128, 0, CommFlag::UniDirectional);
+        over_ipv4.five_tuple.source_addr = ipv4_address();
+        over_ipv4.five_tuple.dest_addr = ipv4_address();
+        runtime_assert(grant(&over_ipv4, Direction::Forward).is_none());
     }
 
     /// pdd_refute: an ICMPv6 code isn't cut to one byte.
