@@ -794,9 +794,9 @@ evaluated any number of times (see "A policy is decoded once, when it is loaded
 1. **All deny statements first**, each tried in both directions. Any match
    denies, and every matching statement is returned with its signals.
 2. **Then allow statements.** Every match is returned, each carrying the rule's
-   index, the direction it matched in, and its signal. The addresses and ports
-   of a visa come from `EvalContext::visa_info_for_hit`, and its expiration
-   from the visa service.
+   index, the direction it matched in, and its signal. The visa service
+   derives the visa's addresses, ports and expiration (`build_visa` in
+   `vs/src/visa_mgr.rs`).
 3. The visa service builds the visa on the first allow match, if the topology
    manager has a route between the two actors. Without a route it denies the
    visa.
@@ -905,6 +905,7 @@ for every policy, actor and packet:
 | `EvalContext::approve_connection` | The role and services are exactly what the matching join policies give. An address the peer only asked for is kept only if a matching join policy pins it. The actor always has an identity key and records the policy's version. |
 | `EvalContext::approve_connected` | True exactly if policy still gives the actor its role and every service it provides. |
 | `Policy::join_services_for_role` | Exactly the services policy grants an actor of that role. |
+| `build_visa` (`vs`) | A visa grants its packet's protocol, addresses and server port in the direction policy matched, and any client port only for a bidirectional flow. It carries the id, expiry and session keys it was given, and its record says who asked, for what, and what allowed it. An ICMPv6 type or code over one byte gets no visa (operator decision, 2026-12-28). |
 
 **Proven means "matches the contract", not "secure".** The contracts state the
 rules this document describes. If a rule is wrong, the proof holds and the
@@ -912,15 +913,17 @@ decision is still wrong.
 
 Not proven:
 
-- The ports and addresses of a visa (`EvalContext::visa_info_for_hit`), policy
+- The visa preview of the `zpt` tool (`EvalContext::visa_info_for_hit`), policy
   loading, and the index of node addresses (`Policy::node_cn_for_addr`).
-- Anything in `vs`, in the nodes or in the compiler. That includes two things
+- Anything else in `vs`: that `build_visa` is given the right hit, path, keys and
+  expiry, and what happens to a visa afterwards.
+- Anything in the nodes or in the compiler. That includes two things
   the reply rules rest on: that a node reports `opening` truthfully, and that
   the receiving Zode enforces the visa's role.
 - That a decision uses a fresh reading of the clock.
 - That two actors never share a fallback identity: it is a 64-bit hash.
 
-The proofs also assume what `libeval/trusted.txt` lists: mostly getters, the
+The proofs also assume what `libeval/trusted.txt` and `vs/trusted.txt` list: mostly getters, the
 clock, log messages, and the functions that change an `Actor`, which have unit
 tests. How to work with the proofs: `visaservice/libeval/AGENTS.md`.
 

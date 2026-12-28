@@ -1,5 +1,5 @@
 #[cfg(verus_only)]
-mod verus_specs;
+pub mod verus_specs;
 
 pub mod actor;
 pub mod attribute;

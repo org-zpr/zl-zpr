@@ -55,6 +55,8 @@ mod router;
 mod signal_worker;
 mod topology_mgr;
 mod trusted_services;
+#[cfg(verus_only)]
+mod verus_specs;
 mod visa_bootstrap;
 mod visa_mgr;
 mod visa_policy;

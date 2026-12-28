@@ -11,7 +11,7 @@
 #   dashboard    the visa service's Go dashboard
 #   integration  the netns integration scripts, one runner each
 #   zpr-dev      the zpr-dev tool's tests
-#   proof        the Verus proofs of the policy evaluator, libeval
+#   proof        the Verus proofs of the policy evaluator, libeval, and of vs
 #
 # macOS and Windows build only the crates that ship there (`-p`), never the
 # whole workspace: most members are Linux-only.
@@ -417,3 +417,6 @@ jobs:
 
     - name: Check the proofs of libeval
       run: visaservice/libeval/verify.sh
+
+    - name: Check the proofs of vs
+      run: visaservice/vs/verify.sh

@@ -8,3 +8,10 @@
 ## Project Note
 - This is early release code, so we do not care about migrating existing
   database state.
+
+## Proven code
+- `libeval`, and `build_visa` in `vs/src/visa_mgr.rs`, are formally proven. The
+  rules, assumptions, examples and habits in `libeval/AGENTS.md` hold for both
+  crates: a contract or an assumption changes only with the operator's approval.
+- Each crate has its own `src/verus_specs.rs`, `trusted.txt` and `verify.sh`.
+  Specs of types both crates use are in `libeval`'s.
