@@ -25,7 +25,6 @@ use libeval::eval::{IPV6_ICMP, TCP, UDP};
 use libeval::eval_result::{Direction, Hit};
 use libeval::policy::Policy;
 use libeval::route::{LinkId, NodeId, Route};
-use zpr::vsapi_types::vsapi_ip_number as ip_proto;
 use zpr::vsapi_types::{
     CommFlag, DockPep, DockPepType, EndpointT, FwdPep, FwdPepStyle, IcmpPep, KeySet, PacketDesc,
     TcpUdpPep, Visa, VisaType, VsapiFiveTuple,
@@ -217,7 +216,8 @@ fn build_visa(
     let pep = if (number == TCP || number == UDP) && server_port != 0 {
         let any_client = matches!(pdesc.comm_flags, CommFlag::BiDirectional);
         // The sender is the client of a request, and the server of a reply. Only the
-        // client's port may be left open (0), and only for a bidirectional flow.
+        // client's port may be left open (0): a bidirectional flow always does, a one-way
+        // flow keeps the packet's own ports.
         // TODO: What is ReRequest flag?
         let ports = match hit.direction {
             Direction::Forward => TcpUdpPep {
@@ -446,12 +446,6 @@ pub(crate) fn dock_pep_matches_five_tuple(visa: &Visa, ft: &VsapiFiveTuple) -> b
             tpep.dest_port == ft.dest_port && tpep.source_port == ft.source_port
         }
         _ => false,
-    }
-}
-
-impl VisaWithMetadata {
-    pub fn new(visa: Visa, metadata: db::VisaMetadata) -> Self {
-        VisaWithMetadata { visa, metadata }
     }
 }
 
@@ -1539,16 +1533,6 @@ async fn a2a_dh_pubkey_bytes(asm: &Assembly, addr: &IpAddr) -> Result<Vec<u8>, S
             debug!(target: VISA, "actor {addr} sent no A2A DH public key; visa session key will be empty");
             Ok(Vec::new())
         }
-    }
-}
-
-fn ep_from_dir(dir: &Direction) -> EndpointT {
-    match dir {
-        // Matched forward direction: client to server.
-        Direction::Forward => EndpointT::Client,
-
-        // Matched reverse direction: server to client.
-        Direction::Reverse => EndpointT::Server,
     }
 }
 

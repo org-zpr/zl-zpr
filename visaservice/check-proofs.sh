@@ -34,7 +34,7 @@ root=$(git rev-parse --show-toplevel)
 # nothing elsewhere. Reads the text of the sources, so the order of attributes
 # and the first line of an item matter, but line numbers don't.
 list_trusted() {
-  grep -rlZ --include='*.rs' -e 'verus!' src tests | LC_ALL=C sort -z | xargs -0 awk '
+  grep -rlZ --include='*.rs' -e 'verus[[:space:]]*!' src tests | LC_ALL=C sort -z | xargs -0 awk '
     FNR == 1 { attrs = "" }
     { sub(/^[ \t]+/, "") }
     /^\/\// || /^$/ { next }
@@ -97,10 +97,10 @@ export RUSTUP_TOOLCHAIN="$VERUS_RUST-x86_64-unknown-linux-gnu"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}/verus
 
 # The build that ships and the test build, which holds the examples: they can
-# differ by `cfg(test)`. Passing is not enough: nothing is verified if the crate is
+# differ by `cfg(test)` or `cfg(debug_assertions)`. Passing is not enough: nothing is verified if the crate is
 # no longer set up for Verus. The target comes after all it depends on, so the
 # last result is its own. Cargo repeats the results of what didn't change.
-for profile in dev test; do
+for profile in release test; do
   echo "Checking the proofs ($profile build)"
   if ! run_verus --profile $profile || ! grep 'results::' "$log" | tail -1 | grep -E ' [1-9][0-9]* verified, 0 errors'; then
     cat "$log"
@@ -112,7 +112,7 @@ done
 echo "Checking that the wrong examples are rejected"
 # The names of the wrong examples, and those that mark an assertion.
 wrong=$(grep -rhoE 'cfg\(pdd_refute = "[^"]*"' src tests | cut -d'"' -f2 | sort)
-marked=$(grep -rhoE '// must fail: .*' src tests | sed 's/.*: //' | sort)
+marked=$(grep -rhoE 'runtime_assert\(.*// must fail: .*' src tests | sed 's/.*: //' | sort)
 if [ -z "$wrong" ] || [ "$wrong" != "$marked" ]; then
   echo "error: each wrong example needs one assertion marked '// must fail: <name>'" >&2
   diff <(echo "$wrong") <(echo "$marked") >&2 || true
