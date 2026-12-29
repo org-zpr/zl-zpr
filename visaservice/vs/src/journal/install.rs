@@ -48,8 +48,7 @@ use crate::logging::targets::JOURNAL;
 use crate::node_auth::AuthRequest;
 use crate::policy_mgr::{PolicySnapshot, PreparedPolicy, StartPolicy};
 use crate::topology_mgr::LinkPlan;
-use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
-use crate::visa_mgr::visa_verdict;
+use crate::visa_mgr::{BOOTSTRAP_VISA_ZPL, visa_verdict};
 
 /// Why an install is superseded: another landed after its candidate was
 /// built, so it would undo that one's. The caller prepares it again.

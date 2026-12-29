@@ -33,8 +33,7 @@ use crate::error::{ServiceError, StoreError};
 use crate::freshness::Enrichment;
 use crate::logging::targets::JOURNAL;
 use crate::login_nonce::Reservation;
-use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
-use crate::visa_mgr::{VisaRecheck, visa_verdict};
+use crate::visa_mgr::{BOOTSTRAP_VISA_ZPL, VisaRecheck, visa_verdict};
 
 /// Why a reauthorize is superseded when the actor's session has ended since
 /// the caller loaded it (the node re-authenticated, or the actor left).

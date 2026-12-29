@@ -63,8 +63,7 @@ use crate::error::ServiceError;
 use crate::journal::mark::Reading;
 use crate::logging::targets::VISA;
 use crate::packet::make_fivetuple_tcp;
-use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
-use crate::visa_mgr::{VisaWithMetadata, dock_pep_matches_five_tuple};
+use crate::visa_mgr::{BOOTSTRAP_VISA_ZPL, VisaWithMetadata, dock_pep_matches_five_tuple};
 use crate::visa_policy::docking_node_for_addr;
 use crate::visareq_worker::{VisaDecision, request_visa_wait_response};
 

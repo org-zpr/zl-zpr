@@ -2889,7 +2889,12 @@ mod expiry_spots {
 mod request_spots {
     use super::tests::build_binding_test_asm;
     use super::*;
+    use crate::db::VisaMetadata;
+    use crate::policy_mgr::PolicySnapshot;
     use crate::test_helpers::make_policy_with_com_conditions;
+    #[cfg(verus_only)]
+    use crate::visa_mgr::BOOTSTRAP_VISA_ZPL;
+    use crate::visa_mgr::{VisaRecheck, visa_verdict};
     use libeval::route::RouteKind;
     use vstd::pervasive::runtime_assert;
     use zpr::vsapi_types::{DockPepType, EndpointT};
@@ -3147,6 +3152,46 @@ mod request_spots {
         runtime_assert(resolved.is_err()); // must fail: one_unknown_is_denied
     }
 
+    // TRUSTED: test fixture; the policy in force.
+    #[verifier::external_body]
+    fn snapshot(asm: &Assembly) -> PolicySnapshot {
+        asm.policy_mgr.get_current_snapshot()
+    }
+
+    /// The verdict on a live visa for the packet of `opening_to(8080)`, if no actor is at any address.
+    async fn verdict_without_actors() -> (verdict: Result<VisaRecheck, ServiceError>)
+        ensures
+            verdict != Ok::<_, ServiceError>(VisaRecheck::AllowSameRoute),
+    {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let metadata = VisaMetadata::new(
+            job.requesting_node, 1, 1, "allow".to_string(), Direction::Forward, None, &job.packet_desc,
+        );
+        proof {
+            reveal_strlit("allow");
+            reveal_strlit("<bootstrap: policy peering>");
+            assert("allow"@.len() != BOOTSTRAP_VISA_ZPL@.len());
+        }
+        let nobody = |_addr: &IpAddr| -> (actor: Result<Option<Actor>, ServiceError>)
+            ensures actor == Ok::<Option<Actor>, ServiceError>(None)
+            { Ok(None) };
+        visa_verdict(&asm, &metadata, &snapshot(&asm), nobody)
+    }
+
+    /// pdd_spot: policy never says that a visa between addresses without actors is still allowed.
+    async fn spot_verdict_without_actors() {
+        let verdict = verdict_without_actors().await;
+        runtime_assert(!matches!(verdict, Ok(VisaRecheck::AllowSameRoute)));
+    }
+
+    /// pdd_refute: it isn't revoked either: it is left unjudged.
+    #[cfg(pdd_refute = "unjudged_is_revoked")]
+    async fn refute_unjudged_is_revoked() {
+        let verdict = verdict_without_actors().await;
+        runtime_assert(matches!(verdict, Ok(VisaRecheck::Revoke))); // must fail: unjudged_is_revoked
+    }
+
     /// pdd_spot: a hit without a route takes the default route.
     #[test]
     fn spot_default_route_is_taken() {
@@ -3189,5 +3234,10 @@ mod request_spots {
     #[tokio::test]
     async fn run_spot_two_unknown_actors_are_denied() {
         spot_two_unknown_actors_are_denied().await;
+    }
+
+    #[tokio::test]
+    async fn run_spot_verdict_without_actors() {
+        spot_verdict_without_actors().await;
     }
 }

@@ -38,6 +38,19 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
+#[cfg(verus_only)]
+use vstd::laws_cmp::obeys_cmp;
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::std_specs::{btree::*, cmp::OrdSpec, hash::*};
+
+#[cfg(verus_only)]
+use crate::verus_specs::{link_key, overlaps, reaches};
+
+verus! {
+
+broadcast use {group_hash_axioms, group_btree_axioms};
+
 /// The most finished operations the mark remembers, however old the oldest
 /// visa request still reading is. It keeps those that ended since that request
 /// read the mark, and forgets the rest; only a request that has run while this
@@ -75,22 +88,73 @@ pub struct VisaReach<'a> {
     pub path: &'a [IpAddr],
 }
 
+/// Whether `actors` names the actor at `addr`.
+// TRUSTED: the standard library's lookup, by the address's own equality and hash.
+#[verifier::external_body]
+fn names_actor(actors: &HashSet<IpAddr>, addr: &IpAddr) -> (named: bool)
+    ensures named == actors@.contains(*addr),
+{
+    actors.contains(addr)
+}
+
+/// Whether `links` names the link between `a` and `b`, in either order.
+// TRUSTED: the standard library's lookup, by the pair's one key; test_actors_cover_endpoints_and_links_cover_paths
+// checks that both orders find it.
+#[verifier::external_body]
+fn names_link(links: &HashSet<(IpAddr, IpAddr)>, a: IpAddr, b: IpAddr) -> (named: bool)
+    ensures named == links@.contains(link_key(a, b)),
+{
+    links.contains(&crate::link_state::pair_key(a, b))
+}
+
 impl Scope {
     /// Whether this scope covers the visa `visa` (see [Scope]).
-    fn covers(&self, visa: VisaReach<'_>) -> bool {
+    fn covers(&self, visa: VisaReach<'_>) -> (covered: bool)
+        ensures
+            // The scope covers the visa exactly if it names one of its endpoints, or a link on its path, or every visa.
+            covered == reaches(*self, visa),
+    {
         match self {
             Scope::All => true,
-            Scope::Actors(actors) => visa.endpoints.iter().any(|addr| actors.contains(addr)),
-            Scope::Links(links) => visa
-                .path
-                .windows(2)
-                .any(|hop| links.contains(&crate::link_state::pair_key(hop[0], hop[1]))),
+            Scope::Actors(actors) => {
+                for i in 0..visa.endpoints.len()
+                    invariant *self == Scope::Actors(*actors), forall|j: int| 0 <= j < i ==> !actors@.contains(#[trigger] visa.endpoints@[j]),
+                {
+                    if names_actor(actors, &visa.endpoints[i]) {
+                        assert(actors@.contains(visa.endpoints@[i as int]));
+                        return true;
+                    }
+                }
+                false
+            }
+            Scope::Links(links) => {
+                let hops = if visa.path.len() == 0 { 0 } else { visa.path.len() - 1 };
+                for i in 0..hops
+                    invariant
+                        *self == Scope::Links(*links),
+                        hops == if visa.path@.len() == 0 { 0 } else { visa.path@.len() - 1 },
+                        forall|j: int| 0 <= j < i ==> !links@.contains(link_key(#[trigger] visa.path@[j], visa.path@[j + 1])),
+                {
+                    if names_link(links, visa.path[i], visa.path[i + 1]) {
+                        assert(links@.contains(link_key(visa.path@[i as int], visa.path@[i + 1])));
+                        return true;
+                    }
+                }
+                false
+            }
         }
     }
 }
 
+/// An operation that can invalidate visas, as the proofs record it: the visas it covers, the sequence value its begin
+/// set, and the one its end set once it has ended.
+pub ghost struct Invalidation {
+    pub scope: Scope,
+    pub began: u64,
+    pub ended: Option<u64>,
+}
+
 /// The mark's state, under one mutex.
-#[derive(Default)]
 struct MarkState {
     /// The sequence: moved on at every begin and every end. A visa request
     /// remembers the value it read.
@@ -105,31 +169,400 @@ struct MarkState {
     forgotten: u64,
     /// The visa requests reading ([Reading]): how many read each value.
     readers: BTreeMap<u64, usize>,
+    /// Every operation there ever was, in the order they began. For the proofs only: it is erased from the build.
+    history: Ghost<Seq<Invalidation>>,
 }
 
 impl MarkState {
+    /// The state and the recorded history agree, and every ended operation that a reading request may need is remembered.
+    spec fn inv(self) -> bool {
+        let ops = self.history@;
+        &&& hash_map_inv(&self.active) && btree_map_inv(&self.readers)
+        &&& self.forgotten <= self.seq
+        &&& forall|r: u64| #[trigger] self.readers@.contains_key(r) ==> r <= self.seq && self.readers@[r] > 0
+        &&& forall|i: int| 0 <= i < ops.len() ==> (#[trigger] ops[i]).began <= self.seq
+                && (ops[i].ended matches Some(end) ==> end <= self.seq)
+        &&& forall|i: int, j: int| 0 <= i < j < ops.len() ==> (#[trigger] ops[i]).began < (#[trigger] ops[j]).began
+        // `active` holds exactly the operations in progress.
+        &&& forall|i: int| 0 <= i < ops.len() && (#[trigger] ops[i]).ended is None
+                ==> self.active@.contains_key(ops[i].began) && self.active@[ops[i].began] == ops[i].scope
+        &&& forall|t: u64| #[trigger] self.active@.contains_key(t) ==> self.in_progress(t)
+        // `ended` holds operations that ended, in order, all after the newest one dropped for the cap.
+        &&& forall|k: int, l: int| 0 <= k < l < self.ended@.len() ==> (#[trigger] self.ended@[k]).0 < (#[trigger] self.ended@[l]).0
+        &&& forall|k: int| 0 <= k < self.ended@.len() ==> self.forgotten < (#[trigger] self.ended@[k]).0 <= self.seq
+        &&& forall|k: int| 0 <= k < self.ended@.len() ==> self.finished(#[trigger] self.ended@[k])
+        // No operation is missing that a request needs.
+        &&& forall|i: int| 0 <= i < ops.len() ==> self.accounted(#[trigger] ops[i])
+    }
+
+    /// `t` is the begin of an operation in progress, with the scope that `active` holds for it.
+    spec fn in_progress(self, t: u64) -> bool {
+        exists|i: int| 0 <= i < self.history@.len() && (#[trigger] self.history@[i]).began == t && self.history@[i].ended is None && self.history@[i].scope == self.active@[t]
+    }
+
+    /// `e` is the end and the scope of an operation that ended.
+    spec fn finished(self, e: (u64, Scope)) -> bool {
+        exists|i: int| 0 <= i < self.history@.len() && (#[trigger] self.history@[i]).ended == Some(e.0) && self.history@[i].scope == e.1
+    }
+
+    /// An ended operation is remembered, or was dropped for the cap, or ended before every reading request read the mark.
+    spec fn accounted(self, op: Invalidation) -> bool {
+        op.ended matches Some(end) ==> {
+            ||| exists|k: int| 0 <= k < self.ended@.len() && #[trigger] self.ended@[k] == (end, op.scope)
+            ||| end <= self.forgotten
+            ||| forall|r: u64| #[trigger] self.readers@.contains_key(r) ==> end <= r
+        }
+    }
+
+    /// A mark that no operation or request has touched.
+    fn new() -> (state: MarkState)
+        ensures
+            state.inv(),
+            // No operation has begun, and no request reads.
+            state.history@ == Seq::<Invalidation>::empty(),
+            state.readers@ == Map::<u64, usize>::empty(),
+            state.seq == 0,
+            state.forgotten == 0 && state.ended@.len() == 0,
+    {
+        MarkState { seq: 0, active: HashMap::new(), ended: VecDeque::new(), forgotten: 0, readers: BTreeMap::new(), history: Ghost(Seq::empty()) }
+    }
+
+    /// Record that an operation over `scope` began, and return its token, for [MarkState::end].
+    fn begin(&mut self, scope: Scope) -> (token: u64)
+        requires
+            old(self).inv(),
+            // The sequence has room: at a billion operations a second it lasts 290 years.
+            old(self).seq < u64::MAX,
+        ensures
+            final(self).inv(),
+            // The operation is in progress from here on, and nothing else changed.
+            token == final(self).seq == old(self).seq + 1,
+            final(self).forgotten == old(self).forgotten && final(self).ended == old(self).ended,
+            final(self).history@ == old(self).history@.push(Invalidation { scope, began: token, ended: None }),
+            final(self).readers@ == old(self).readers@,
+    {
+        self.seq += 1;
+        let token = self.seq;
+        self.history = Ghost(self.history@.push(Invalidation { scope, began: token, ended: None }));
+        self.active.insert(token, scope);
+        proof {
+            let was = old(self).history@;
+            assert forall|t: u64| #[trigger] self.active@.contains_key(t) implies self.in_progress(t) by {
+                if t == token { assert(self.history@[was.len() as int].began == t); }
+                else {
+                    assert(old(self).in_progress(t));
+                    let i = choose|i: int| 0 <= i < was.len() && (#[trigger] was[i]).began == t && was[i].ended is None && was[i].scope == old(self).active@[t];
+                    assert(self.history@[i] == was[i]);
+                }
+            }
+            assert forall|k: int| 0 <= k < self.ended@.len() implies self.finished(#[trigger] self.ended@[k]) by {
+                assert(old(self).finished(old(self).ended@[k]));
+                let i = choose|i: int| 0 <= i < was.len() && (#[trigger] was[i]).ended == Some(self.ended@[k].0) && was[i].scope == self.ended@[k].1;
+                assert(self.history@[i] == was[i]);
+            }
+            assert forall|i: int| 0 <= i < self.history@.len() implies self.accounted(#[trigger] self.history@[i]) by {
+                if i < was.len() { assert(old(self).accounted(was[i])); }
+            }
+        }
+        token
+    }
+
+    /// End the operation that began with `token`: move the sequence on and remember the operation as finished there.
+    fn end(&mut self, token: u64)
+        requires
+            old(self).inv(),
+            // The sequence has room.
+            old(self).seq < u64::MAX,
+        ensures
+            final(self).inv(),
+            final(self).readers@ == old(self).readers@,
+            final(self).seq == old(self).seq + 1,
+            // An operation that a request may need is dropped only if too many are remembered.
+            old(self).ended@.len() < ENDED_KEPT ==> final(self).forgotten == old(self).forgotten,
+            // That operation has ended, at the sequence value reached now, and no other one changed.
+            final(self).history@ == old(self).history@.map_values(|op: Invalidation|
+                if op.began == token && op.ended is None { Invalidation { ended: Some(final(self).seq), ..op } } else { op }),
+    {
+        self.seq += 1;
+        let seq = self.seq;
+        let ghost was = self.history@;
+        self.history = Ghost(was.map_values(|op: Invalidation|
+            if op.began == token && op.ended is None { Invalidation { ended: Some(seq), ..op } } else { op }));
+        if let Some(scope) = self.active.remove(&token) {
+            self.ended.push_back((seq, scope));
+        }
+        proof {
+            let now = self.history@;
+            assert(old(self).active@.contains_key(token) ==> old(self).in_progress(token));
+            assert forall|t: u64| #[trigger] self.active@.contains_key(t) implies self.in_progress(t) by {
+                assert(old(self).in_progress(t));
+                let i = choose|i: int| 0 <= i < was.len() && (#[trigger] was[i]).began == t && was[i].ended is None && was[i].scope == old(self).active@[t];
+                assert(now[i] == was[i]);
+            }
+            assert forall|k: int| 0 <= k < self.ended@.len() implies self.finished(#[trigger] self.ended@[k]) by {
+                if k < old(self).ended@.len() {
+                    assert(old(self).finished(old(self).ended@[k]));
+                    let i = choose|i: int| 0 <= i < was.len() && (#[trigger] was[i]).ended == Some(self.ended@[k].0) && was[i].scope == self.ended@[k].1;
+                    assert(now[i] == was[i]);
+                } else {
+                    let i = choose|i: int| 0 <= i < was.len() && (#[trigger] was[i]).began == token && was[i].ended is None && was[i].scope == old(self).active@[token];
+                    assert(now[i].ended == Some(seq));
+                }
+            }
+            assert forall|i: int| 0 <= i < now.len() implies self.accounted(#[trigger] now[i]) by {
+                assert(old(self).accounted(was[i]));
+                if was[i].ended is Some {
+                    let end = was[i].ended->0;
+                    if exists|k: int| 0 <= k < old(self).ended@.len() && #[trigger] old(self).ended@[k] == (end, was[i].scope) {
+                        let k = choose|k: int| 0 <= k < old(self).ended@.len() && #[trigger] old(self).ended@[k] == (end, was[i].scope);
+                        assert(self.ended@[k] == (end, was[i].scope));
+                    }
+                } else if was[i].began == token {
+                    assert(self.ended@[self.ended@.len() - 1] == (seq, was[i].scope));
+                }
+            }
+        }
+        self.forget_ended();
+    }
+
+    /// Record a request that reads the mark now, and return the value it read.
+    fn read(&mut self) -> (start: u64)
+        requires
+            old(self).inv(),
+            // There is room to count one more request.
+            old(self).readers@.contains_key(old(self).seq) ==> old(self).readers@[old(self).seq] < usize::MAX,
+        ensures
+            final(self).inv(),
+            final(self).history@ == old(self).history@,
+            // The request read the current value, and is counted as reading from there.
+            start == final(self).seq == old(self).seq,
+            final(self).forgotten == old(self).forgotten && final(self).ended == old(self).ended,
+            final(self).readers@.contains_key(start),
+    {
+        let start = self.seq;
+        self.hold(start);
+        start
+    }
+
+    /// Count one more request that read `start`, either now or as a copy of one that is still counted.
+    fn hold(&mut self, start: u64)
+        requires
+            old(self).inv(),
+            start == old(self).seq || old(self).readers@.contains_key(start),
+            // There is room to count one more request.
+            old(self).readers@.contains_key(start) ==> old(self).readers@[start] < usize::MAX,
+        ensures
+            final(self).inv(),
+            final(self).history@ == old(self).history@,
+            final(self).forgotten == old(self).forgotten && final(self).ended == old(self).ended,
+            final(self).seq == old(self).seq,
+            final(self).readers@ == old(self).readers@.insert(start,
+                (if old(self).readers@.contains_key(start) { old(self).readers@[start] + 1 } else { 1 }) as usize),
+    {
+        let held = match self.readers.get(&start) { Some(held) => *held, None => 0 };
+        self.readers.insert(start, held + 1);
+        proof { self.same_history(*old(self)); }
+    }
+
+    /// Counting requests at the current value, or no longer counting some, keeps the invariant.
+    proof fn same_history(self, was: MarkState)
+        requires was.inv(), self.history == was.history, self.active == was.active, self.ended == was.ended,
+            self.forgotten == was.forgotten, self.seq == was.seq, btree_map_inv(&self.readers),
+            forall|r: u64| #[trigger] self.readers@.contains_key(r) ==> (was.readers@.contains_key(r) || r == self.seq) && self.readers@[r] > 0,
+        ensures self.inv(),
+    {
+        assert forall|t: u64| #[trigger] self.active@.contains_key(t) implies self.in_progress(t) by { assert(was.in_progress(t)); }
+        assert forall|k: int| 0 <= k < self.ended@.len() implies self.finished(#[trigger] self.ended@[k]) by { assert(was.finished(was.ended@[k])); }
+        assert forall|i: int| 0 <= i < self.history@.len() implies self.accounted(#[trigger] self.history@[i]) by { assert(was.accounted(was.history@[i])); }
+    }
+
+    /// A request that read `start` is done: forget what only it needed.
+    fn release(&mut self, start: u64)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).history@ == old(self).history@,
+            final(self).seq == old(self).seq,
+            old(self).ended@.len() <= ENDED_KEPT ==> final(self).forgotten == old(self).forgotten,
+            // One request fewer is counted at `start`, and no other count changed.
+            !old(self).readers@.contains_key(start) ==> final(self).readers@ == old(self).readers@,
+            old(self).readers@.contains_key(start) ==> final(self).readers@ == (if old(self).readers@[start] > 1 {
+                old(self).readers@.insert(start, (old(self).readers@[start] - 1) as usize)
+            } else {
+                old(self).readers@.remove(start)
+            }),
+    {
+        let held = match self.readers.get(&start) { Some(held) => *held, None => 0 };
+        if held > 1 {
+            self.readers.insert(start, held - 1);
+        } else {
+            self.readers.remove(&start);
+        }
+        proof {
+            self.same_history(*old(self));
+            if !old(self).readers@.contains_key(start) { assert(self.readers@ =~= old(self).readers@); }
+        }
+        self.forget_ended();
+    }
+
     /// Forget the finished operations no reading request can need: those that
     /// ended before the oldest reading request read the mark (every request
     /// that reads later reads a later value). Beyond [ENDED_KEPT] the oldest
     /// go anyway, and a request that read before them counts as overlapped.
-    fn forget_ended(&mut self) {
-        let oldest = self.readers.keys().next().copied().unwrap_or(self.seq);
-        while self.ended.front().is_some_and(|(end, _)| *end <= oldest) {
-            self.ended.pop_front();
+    fn forget_ended(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).history@ == old(self).history@,
+            final(self).readers@ == old(self).readers@,
+            // An operation that a request may need is dropped only if too many are remembered.
+            old(self).ended@.len() <= ENDED_KEPT ==> final(self).forgotten == old(self).forgotten,
+            final(self).seq == old(self).seq,
+    {
+        let mut starts = self.readers.keys();
+        let ghost order = vstd::std_specs::iter::IteratorSpec::remaining(&starts);
+        let oldest = match starts.next() { Some(start) => *start, None => self.seq };
+        assert forall|r: u64| #[trigger] self.readers@.contains_key(r) implies oldest <= r by {
+            broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+            assert(order.unref().to_set().contains(r));
+            let k = choose|k: int| 0 <= k < order.len() && order.unref()[k] == r;
+            assert(*order[k] == r && *order[0] == oldest);
+            assert(obeys_cmp::<&u64>());
+            assert(increasing_seq(order));
+            assert(k > 0 ==> <&u64 as OrdSpec>::cmp_spec(&order[0], &order[k]) is Less);
         }
-        while self.ended.len() > ENDED_KEPT {
+        while self.ended.len() > 0 && self.ended[0].0 <= oldest
+            invariant self.inv(), self.history == old(self).history, self.readers == old(self).readers, self.seq == old(self).seq,
+                self.ended@.len() <= old(self).ended@.len(),
+                old(self).ended@.len() <= ENDED_KEPT ==> self.forgotten == old(self).forgotten,
+                forall|r: u64| #[trigger] self.readers@.contains_key(r) ==> oldest <= r,
+            decreases self.ended@.len(),
+        {
+            let ghost was = *self;
+            self.ended.pop_front();
+            proof { self.dropped_first(was); }
+        }
+        while self.ended.len() > ENDED_KEPT
+            invariant self.inv(), self.history == old(self).history, self.readers == old(self).readers, self.seq == old(self).seq,
+                self.ended@.len() <= old(self).ended@.len(),
+                old(self).ended@.len() <= ENDED_KEPT ==> self.forgotten == old(self).forgotten,
+            decreases self.ended@.len(),
+        {
+            let ghost was = *self;
             if let Some((end, _)) = self.ended.pop_front() {
                 self.forgotten = end;
             }
+            proof { self.dropped_first(was); }
         }
+    }
+
+    /// Dropping the oldest ended operation keeps the invariant, if no request needs it or `forgotten` records it.
+    proof fn dropped_first(self, was: MarkState)
+        requires was.inv(), was.ended@.len() > 0, self.ended@ == was.ended@.drop_first(),
+            self.history == was.history, self.active == was.active, self.readers == was.readers, self.seq == was.seq,
+            self.forgotten == was.forgotten || self.forgotten == was.ended@[0].0,
+            self.forgotten == was.ended@[0].0 || forall|r: u64| #[trigger] self.readers@.contains_key(r) ==> was.ended@[0].0 <= r,
+        ensures self.inv(),
+    {
+        assert forall|t: u64| #[trigger] self.active@.contains_key(t) implies self.in_progress(t) by { assert(was.in_progress(t)); }
+        assert forall|k: int| 0 <= k < self.ended@.len() implies self.finished(#[trigger] self.ended@[k]) && self.forgotten < self.ended@[k].0 <= self.seq by {
+            assert(self.ended@[k] == was.ended@[k + 1]);
+            assert(was.finished(was.ended@[k + 1]));
+            assert(was.ended@[0].0 < was.ended@[k + 1].0);
+        }
+        assert forall|i: int| 0 <= i < self.history@.len() implies self.accounted(#[trigger] self.history@[i]) by {
+            let op = was.history@[i];
+            assert(was.accounted(op));
+            if op.ended is Some && exists|k: int| 0 <= k < was.ended@.len() && #[trigger] was.ended@[k] == (op.ended->0, op.scope) {
+                let k = choose|k: int| 0 <= k < was.ended@.len() && #[trigger] was.ended@[k] == (op.ended->0, op.scope);
+                if k > 0 { assert(self.ended@[k - 1] == was.ended@[k]); }
+            }
+        }
+    }
+
+    /// Whether an operation covering the visa `visa` overlapped a request that read `start`. It says so, too, if it can't
+    /// tell: the request is older than the remembered history, or its reading is gone while operations ran.
+    fn overlapped(&self, start: u64, visa: VisaReach<'_>) -> (result: bool)
+        requires self.inv(),
+        ensures
+            // No operation that covers the visa and overlapped the request goes unnoticed.
+            (exists|i: int| 0 <= i < self.history@.len() && overlaps(#[trigger] self.history@[i], start, visa)) ==> result,
+            // A request is refused only for such an operation, or because what happened since it read is not remembered.
+            result ==> {
+                ||| exists|i: int| 0 <= i < self.history@.len() && overlaps(#[trigger] self.history@[i], start, visa)
+                ||| self.forgotten > start
+                ||| start != self.seq && !self.readers@.contains_key(start)
+            },
+    {
+        // A request that no longer holds its reading has no history kept for it.
+        let unread = start != self.seq && !self.readers.contains_key(&start);
+        if self.forgotten > start || unread {
+            return true;
+        }
+        for scope in it: self.active.values()
+            invariant
+                self.inv(),
+                it.seq().unref().to_set() == self.active@.values(),
+                forall|j: int| 0 <= j < it.index() ==> !reaches(*#[trigger] it.seq()[j], visa),
+        {
+            if scope.covers(visa) {
+                proof {
+                    assert(it.seq().unref()[it.index() as int] == *scope);
+                    assert(self.active@.values().contains(*scope));
+                    let t = choose|t: u64| #[trigger] self.active@.contains_key(t) && self.active@[t] == *scope;
+                    assert(self.in_progress(t));
+                }
+                return true;
+            }
+        }
+        proof {
+            assert forall|i: int| 0 <= i < self.history@.len() && (#[trigger] self.history@[i]).ended is None implies !reaches(self.history@[i].scope, visa) by {
+                let s = self.history@[i].scope;
+                assert(self.active@.values().contains(s));
+            }
+        }
+        let mut i = self.ended.len();
+        while i > 0 && self.ended[i - 1].0 > start
+            invariant
+                self.inv(), i <= self.ended@.len(),
+                forall|k: int| i <= k < self.ended@.len() ==> !reaches((#[trigger] self.ended@[k]).1, visa),
+            decreases i,
+        {
+            i -= 1;
+            if self.ended[i].1.covers(visa) {
+                assert(self.finished(self.ended@[i as int]));
+                return true;
+            }
+        }
+        proof {
+            assert forall|j: int| 0 <= j < self.history@.len() implies !overlaps(#[trigger] self.history@[j], start, visa) by {
+                assert(self.accounted(self.history@[j]));
+            }
+        }
+        false
     }
 }
 
+} // verus!
+
 /// The in-progress mark. One per visa service, in the journal
 /// ([crate::journal::Journal::mark]).
-#[derive(Default)]
+///
+/// The verifier can't read a mutex or a `Drop`, so this type and its guards only take the
+/// lock and call [MarkState], which is proven.
 pub struct InvalidationMark {
     state: Mutex<MarkState>,
+}
+
+impl Default for InvalidationMark {
+    /// A mark that no operation or request has touched.
+    fn default() -> Self {
+        InvalidationMark {
+            state: Mutex::new(MarkState::new()),
+        }
+    }
 }
 
 /// An operation in progress ([InvalidationMark::begin]). Dropping it clears
@@ -143,13 +576,7 @@ impl Drop for InProgress<'_> {
     /// End the operation: move the sequence on and remember the operation as
     /// finished there.
     fn drop(&mut self) {
-        let mut state = self.mark.lock();
-        state.seq += 1;
-        let seq = state.seq;
-        if let Some(scope) = state.active.remove(&self.token) {
-            state.ended.push_back((seq, scope));
-        }
-        state.forget_ended();
+        self.mark.lock().end(self.token);
     }
 }
 
@@ -174,7 +601,7 @@ impl Clone for Reading {
     /// whose one read of the mark precedes the inputs of several requests (a
     /// renewal's read of what is due, before it mints each).
     fn clone(&self) -> Self {
-        *self.mark.lock().readers.entry(self.start).or_default() += 1;
+        self.mark.lock().hold(self.start);
         Reading {
             mark: self.mark.clone(),
             start: self.start,
@@ -185,16 +612,7 @@ impl Clone for Reading {
 impl Drop for Reading {
     /// The request is done: forget what only it needed.
     fn drop(&mut self) {
-        let mut state = self.mark.lock();
-        if let std::collections::btree_map::Entry::Occupied(mut readers) =
-            state.readers.entry(self.start)
-        {
-            *readers.get_mut() -= 1;
-            if *readers.get() == 0 {
-                readers.remove();
-            }
-        }
-        state.forget_ended();
+        self.mark.lock().release(self.start);
     }
 }
 
@@ -208,11 +626,10 @@ impl InvalidationMark {
     /// progress. Call it before the operation reads the visa set, and drop
     /// the guard once the operation is applied.
     pub fn begin(&self, scope: Scope) -> InProgress<'_> {
-        let mut state = self.lock();
-        state.seq += 1;
-        let token = state.seq;
-        state.active.insert(token, scope);
-        InProgress { mark: self, token }
+        InProgress {
+            mark: self,
+            token: self.lock().begin(scope),
+        }
     }
 
     /// Mark the removal of actors in progress: the visas of `actors`
@@ -241,12 +658,9 @@ impl InvalidationMark {
     /// included, and travels with the visa request to its commit check
     /// (module docs).
     pub fn read(self: &Arc<Self>) -> Reading {
-        let mut state = self.lock();
-        let start = state.seq;
-        *state.readers.entry(start).or_default() += 1;
         Reading {
             mark: self.clone(),
-            start,
+            start: self.lock().read(),
         }
     }
 
@@ -254,19 +668,10 @@ impl InvalidationMark {
     /// that read `start` ([Self::read]): it was in
     /// progress when the request read `start`, or began since. Called once the
     /// visa is stored. A request older than the remembered history counts as
-    /// overlapped.
+    /// overlapped, and so does one whose [Reading] was dropped, once any
+    /// operation has begun or ended since.
     pub fn overlapped(&self, start: u64, visa: VisaReach<'_>) -> bool {
-        let state = self.lock();
-        state.forgotten > start
-            || state.active.values().any(|scope| scope.covers(visa))
-            // Newest first, stopping at the first that ended before `start`:
-            // the ones older than it did too.
-            || state
-                .ended
-                .iter()
-                .rev()
-                .take_while(|(end, _)| *end > start)
-                .any(|(_, scope)| scope.covers(visa))
+        self.lock().overlapped(start, visa)
     }
 
     /// [Self::overlapped] for a visa known only by its endpoints, with no
@@ -281,6 +686,77 @@ impl InvalidationMark {
             },
         )
     }
+}
+
+/// Concrete answers of [MarkState]. The verifier derives each one from the contracts alone, and `cargo test` checks the
+/// real code gives it.
+#[cfg(test)]
+mod spots {
+    use super::*;
+    use vstd::pervasive::runtime_assert;
+
+    verus! {
+
+    /// Whether an operation over `scope` that began before a request read the mark, if `before`, else after it, and
+    /// ended before the request read, if `over`, else after it, overlaps the request.
+    fn overlap(scope: Scope, before: bool, over: bool) -> (result: bool)
+        ensures
+            result == (!(before && over) && reaches(scope, VisaReach { endpoints: &[], path: &[] })),
+    {
+        let ghost covered = scope;
+        let mut state = MarkState::new();
+        let start;
+        if before {
+            let token = state.begin(scope);
+            if over {
+                state.end(token);
+                start = state.read();
+            } else {
+                start = state.read();
+                state.end(token);
+            }
+        } else {
+            start = state.read();
+            let token = state.begin(scope);
+            state.end(token);
+        }
+        proof {
+            assert(state.history@.len() == 1);
+            assert(state.history@[0].scope == covered && state.history@[0].ended is Some);
+        }
+        state.overlapped(start, VisaReach { endpoints: &[], path: &[] })
+    }
+
+    /// pdd_spot: an operation over every visa overlaps a request it spans, or that it runs in, but not one that read
+    /// the mark after it ended.
+    #[test]
+    fn spot_overlap_follows_the_reading() {
+        runtime_assert(overlap(Scope::All, true, false));
+        runtime_assert(overlap(Scope::All, false, false));
+        runtime_assert(!overlap(Scope::All, true, true));
+    }
+
+    /// pdd_refute: an operation in progress at the reading doesn't go unnoticed because it ended before the check.
+    #[cfg(pdd_refute = "ended_operation_unnoticed")]
+    #[test]
+    fn refute_ended_operation_unnoticed() {
+        runtime_assert(!overlap(Scope::All, true, false)); // must fail: ended_operation_unnoticed
+    }
+
+    /// pdd_spot: an operation that names no actor of the visa doesn't overlap its request.
+    #[test]
+    fn spot_other_actors_do_not_overlap() {
+        runtime_assert(!overlap(Scope::Actors(HashSet::new()), false, false));
+    }
+
+    /// pdd_refute: an operation doesn't refuse a request whose visa it doesn't cover.
+    #[cfg(pdd_refute = "unrelated_operation_refuses")]
+    #[test]
+    fn refute_unrelated_operation_refuses() {
+        runtime_assert(overlap(Scope::Actors(HashSet::new()), false, false)); // must fail: unrelated_operation_refuses
+    }
+
+    } // verus!
 }
 
 #[cfg(test)]
@@ -460,6 +936,21 @@ mod tests {
             mark.lock().ended.is_empty(),
             "forgotten once no reading needs it"
         );
+    }
+
+    /// A number read by a [Reading] that is gone keeps no history: an operation
+    /// that ended since is forgotten, so the check cannot say it did not overlap.
+    #[test]
+    fn test_a_dropped_reading_counts_as_overlapped() {
+        let mark = Arc::new(InvalidationMark::default());
+        let visa = [ip("fd5a::1")];
+        let start = mark.read().start();
+        assert!(
+            !mark.overlapped_endpoints(start, &visa),
+            "nothing ran since"
+        );
+        drop(mark.begin(actors(&["fd5a::1"])));
+        assert!(mark.overlapped_endpoints(start, &visa));
     }
 
     /// A request that has read for longer than the history holds fails

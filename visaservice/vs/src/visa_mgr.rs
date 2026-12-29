@@ -12,10 +12,11 @@ use crate::config;
 use crate::db;
 use crate::db::VisaMetadata;
 use crate::error::{ServiceError, StoreError};
+use crate::journal::mark::VisaReach;
 use crate::logging::targets::VISA;
 use crate::packet::make_fivetuple_tcp;
 use crate::policy_mgr::PolicySnapshot;
-use crate::visa_bootstrap::{BOOTSTRAP_VISA_LIFETIME, BOOTSTRAP_VISA_ZPL};
+use crate::visa_bootstrap::BOOTSTRAP_VISA_LIFETIME;
 use crate::visa_policy::{
     PolicyOutcome, docking_node_for_addr, evaluate_against_policy, route_for_allow,
 };
@@ -38,10 +39,18 @@ use crate::verus_specs::*;
 #[cfg(verus_only)]
 use libeval::verus_specs::{dest_port, protocol, source_port};
 
+verus! {
+
 /// Why [VisaMgr::check_commit_overlap] refuses a visa: an operation that can invalidate it
 /// overlapped its request ([crate::journal::mark]).
 pub(crate) const OVERLAPPED_AT_COMMIT: &str =
     "an operation that can revoke it ran while it was issued";
+
+/// Stands in for the ZPL source on a bootstrap visa, which has no matching com policy.
+/// The core-visa code reads it to tell a bootstrap visa from a core visa (J5c).
+pub const BOOTSTRAP_VISA_ZPL: &str = "<bootstrap: policy peering>";
+
+} // verus!
 
 #[derive(Clone)]
 pub struct VisaMgr {
@@ -286,8 +295,6 @@ fn unsupported_packet(pdesc: &PacketDesc) -> ServiceError {
     ))
 }
 
-} // verus!
-
 /// Outcome of re-checking an existing visa against a newer policy snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisaRecheck {
@@ -299,8 +306,6 @@ pub enum VisaRecheck {
     /// changed -- revoke.
     Revoke,
 }
-
-verus! {
 
 /// Node path for `route` in flow order: the node the packets enter the fabric at first,
 /// then every node they traverse, ending at the node serving the destination. `None` for a
@@ -334,15 +339,17 @@ async fn path_for_flow(
     path_from_ingress(asm, ingress, route)
 }
 
-} // verus!
-
 /// [path_for_flow] for a source whose docking node `ingress` the caller has
 /// resolved already. Reads memory only.
+// TRUSTED: asks the router; the contract only names what was read.
+#[verifier::external_body]
 fn path_from_ingress(
     asm: &Assembly,
     ingress: IpAddr,
     route: &Route,
-) -> Result<Option<Vec<IpAddr>>, ServiceError> {
+) -> (result: Result<Option<Vec<IpAddr>>, ServiceError>)
+    ensures result matches Ok(path) ==> leads_along(*route, ingress, nodes_of(path)),
+{
     if !matches!(route.kind, libeval::route::RouteKind::Multihop) {
         return Ok(None);
     }
@@ -373,8 +380,31 @@ pub(crate) fn visa_verdict(
     metadata: &VisaMetadata,
     psnap: &PolicySnapshot,
     actor_at: impl Fn(&IpAddr) -> Result<Option<Actor>, ServiceError>,
-) -> Result<VisaRecheck, ServiceError> {
-    if metadata.zpl == BOOTSTRAP_VISA_ZPL {
+) -> (result: Result<VisaRecheck, ServiceError>)
+    requires
+        // The caller can say which actor is at any address.
+        forall|addr: IpAddr| #[trigger] actor_at.requires((&addr,)),
+    ensures
+        // A bootstrap visa is always judged, and is kept only while the relay's peering authorizes it.
+        metadata.zpl@ == BOOTSTRAP_VISA_ZPL@ ==> {
+            &&& result matches Ok(verdict) && !(verdict is SkipUnresolvedActor)
+            &&& result matches Ok(VisaRecheck::AllowSameRoute) ==> peering_authorizes(*psnap, *metadata)
+        },
+        // Any other visa is kept only if policy still allows its packet in the visa's own role, between the actors at its
+        // two addresses, and on its stored path.
+        (metadata.zpl@ != BOOTSTRAP_VISA_ZPL@ && result == Ok::<_, ServiceError>(VisaRecheck::AllowSameRoute)) ==>
+            exists|src: Actor, dst: Actor| {
+                &&& actor_at.ensures((&metadata.five_tuple.source_addr,), Ok(Some(src)))
+                &&& actor_at.ensures((&metadata.five_tuple.dest_addr,), Ok(Some(dst)))
+                &&& #[trigger] still_allowed(*metadata, src, dst, snapshot_policy(*psnap))
+            },
+        // A visa is left unjudged only if there is no actor at one of its addresses.
+        result matches Ok(VisaRecheck::SkipUnresolvedActor) ==> {
+            ||| actor_at.ensures((&metadata.five_tuple.source_addr,), Ok(None))
+            ||| actor_at.ensures((&metadata.five_tuple.dest_addr,), Ok(None))
+        },
+{
+    if metadata.zpl.as_str() == BOOTSTRAP_VISA_ZPL {
         // Its path is stitched from the peering and never moves, so "same route" holds
         // for as long as the peering does.
         return Ok(
@@ -389,7 +419,7 @@ pub(crate) fn visa_verdict(
     // Nor is `opening`: it is a fact of one packet, and the visa covers a whole
     // flow. The visa's direction, checked below, decides instead.
     let pkt = PacketDesc {
-        five_tuple: metadata.five_tuple.clone(),
+        five_tuple: metadata.five_tuple,
         comm_flags: CommFlag::BiDirectional,
         opening: false,
     };
@@ -412,25 +442,66 @@ pub(crate) fn visa_verdict(
             } => (hits, default_route, src_dock),
             PolicyOutcome::Deny(_) => return Ok(VisaRecheck::Revoke),
         };
+    let ghost all_hits = hits@;
 
     // Only a rule that allows the packet in the visa's own role keeps the visa.
-    hits.retain(|hit| hit.direction == metadata.direction);
-    if hits.is_empty() {
+    let Some(own) = first_in_role(&hits, metadata.direction) else {
         return Ok(VisaRecheck::Revoke);
-    }
+    };
+    let own_hit = hits.swap_remove(own);
 
     // Still allowed: revoke iff the newly-selected route differs from the
     // stored path. Derive the new path exactly as create_visa did so the
     // comparison is apples-to-apples.
-    let route = route_for_allow(&hits, default_route)?;
+    let route = route_for_allow(&[own_hit], default_route)?;
     match path_from_ingress(asm, src_dock, &route) {
-        Ok(new_path) if new_path == metadata.path => Ok(VisaRecheck::AllowSameRoute),
+        Ok(new_path) if same_path(&new_path, &metadata.path) => {
+            proof {
+                assert(allowed_by(all_hits, src, dst, pkt, *policy));
+                assert(all_hits[own as int].direction == metadata.direction);
+                assert(leads_along(route, src_dock, nodes_of(metadata.path)));
+                assert(still_allowed(*metadata, src, dst, snapshot_policy(*psnap)));
+            }
+            Ok(VisaRecheck::AllowSameRoute)
+        }
         Ok(_) => Ok(VisaRecheck::Revoke),
         // The source's docking node is no longer on the new route (topology
         // moved under us) -- the route definitely changed, so revoke.
         Err(_) => Ok(VisaRecheck::Revoke),
     }
 }
+
+/// The first of `hits` that allows its packet in `role`: for requests or for replies.
+fn first_in_role(hits: &Vec<Hit>, role: Direction) -> (found: Option<usize>)
+    ensures
+        // It is one of the hits, and has that role.
+        found matches Some(i) ==> i < hits@.len() && hits@[i as int].direction == role,
+        // There is none only if no hit has that role.
+        found is None ==> forall|i: int| 0 <= i < hits@.len() ==> (#[trigger] hits@[i]).direction != role,
+{
+    for i in 0..hits.len()
+        invariant forall|j: int| 0 <= j < i ==> (#[trigger] hits@[j]).direction != role,
+    {
+        if matches!(
+            (hits[i].direction, role),
+            (Direction::Forward, Direction::Forward) | (Direction::Reverse, Direction::Reverse)
+        ) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Whether two recorded paths name the same nodes in the same order, or are both absent.
+// TRUSTED: the standard library's comparison of lists of addresses.
+#[verifier::external_body]
+fn same_path(a: &Option<Vec<IpAddr>>, b: &Option<Vec<IpAddr>>) -> (same: bool)
+    ensures same == (nodes_of(*a) == nodes_of(*b)),
+{
+    a == b
+}
+
+} // verus!
 
 /// True if the visa's dock PEP is for exactly this five-tuple: both addresses and both TCP
 /// ports. A visa with no dock PEP cannot match -- only full visas are stored, so that is a bug
@@ -766,7 +837,7 @@ impl VisaMgr {
                 &&& created.metadata.created_vinst == vinst
             },
             // It passed the checks that follow its storing: its route is up and no revocation overlapped the request.
-            result matches Ok(created) ==> passed_commit_checks(created.visa.issuer_id, commit_generation),
+            result matches Ok(created) ==> passed_commit_checks(created, *route, commit_generation),
     {
         let path = path_for_flow(asm, &pdesc.five_tuple.source_addr, route).await?;
         let visa_id = self.next_visa_id().await?;
@@ -813,8 +884,6 @@ impl VisaMgr {
     /// Check a visa that was just stored, and make it deliverable if it passes: its route
     /// is up, and no control operation since `commit_generation` may have missed it. If
     /// not, it is revoked (or quarantined), stays pending, and its request fails.
-    // TRUSTED: the checks are not proven yet; the contract only names that they passed.
-    #[verifier::external_body]
     async fn run_commit_checks(
         &self,
         asm: &Assembly,
@@ -822,7 +891,9 @@ impl VisaMgr {
         route: &Route,
         commit_generation: u64,
     ) -> (result: Result<(), ServiceError>)
-        ensures result is Ok ==> passed_commit_checks(vwmd.visa.issuer_id, commit_generation),
+        ensures
+            // It succeeds only for a visa that passed every check.
+            result is Ok ==> passed_commit_checks(*vwmd, *route, commit_generation),
     {
         // Test seam (zl-zipline#248): a revocation landing right after the store.
         // Compiled out of release.
@@ -835,40 +906,32 @@ impl VisaMgr {
 
         // The path was derived from the live router after the route was chosen, so it
         // must also still end where the destination is docked now.
-        let egress = match &vwmd.metadata.path {
-            Some(_) => {
-                crate::visa_policy::docking_node_for_addr(asm, &vwmd.metadata.five_tuple.dest_addr).await
-            }
+        let path = recorded_path(&vwmd.metadata);
+        let egress = match path {
+            Some(_) => docking_node_now(asm, &vwmd.metadata.five_tuple.dest_addr).await,
             None => None,
         };
-        let mut checked = self
-            .revoke_if_route_down(
-                asm,
-                vwmd.visa.issuer_id,
-                &route.links,
-                vwmd.metadata.path.as_deref(),
-                egress,
-            )
-            .await;
-        if checked.is_ok() {
-            checked = self
-                .check_commit_overlap(asm, vwmd, commit_generation)
-                .await;
-        }
-        if checked.is_ok() {
-            checked = self.mark_committed(vwmd.visa.issuer_id).await;
-        }
-        checked
+        self.revoke_if_route_down(asm, vwmd.visa.issuer_id, links_of(route), path, egress)
+            .await?;
+        self.check_commit_overlap(asm, vwmd, commit_generation).await?;
+        self.mark_committed(vwmd, Ghost((*route, commit_generation))).await
     }
-}
 
-} // verus!
-
-impl VisaMgr {
     /// Mark a visa that passed its commit checks committed ([db::CommitState]), making it
     /// deliverable. A visa that cannot be marked stays withheld, so its request is
     /// refused and the visa revoked ([VisaMgr::refuse_at_commit]).
-    async fn mark_committed(&self, visa_id: u64) -> Result<(), ServiceError> {
+    // TRUSTED: writes to the store; nothing is assumed about it. The verifier checks the precondition at each call.
+    #[verifier::external_body]
+    async fn mark_committed(
+        &self,
+        vwmd: &VisaWithMetadata,
+        _checked: Ghost<(Route, u64)>,
+    ) -> Result<(), ServiceError>
+        requires
+            // No visa becomes deliverable before it passed every check, for its route and the value its request read.
+            passed_commit_checks(*vwmd, _checked@.0, _checked@.1),
+    {
+        let visa_id = vwmd.visa.issuer_id;
         let why = match self.repo.mark_visa_committed(visa_id).await {
             Ok(true) => return Ok(()),
             Ok(false) => "it expired before it was committed".to_string(),
@@ -876,7 +939,63 @@ impl VisaMgr {
         };
         Err(self.refuse_at_commit(visa_id, &why).await)
     }
+}
 
+/// The nodes on the visa's path, if it records one.
+fn recorded_path(metadata: &VisaMetadata) -> (path: Option<&[IpAddr]>)
+    ensures
+        path is Some == metadata.path is Some,
+        path matches Some(nodes) ==> nodes@ == metadata.path->0@,
+{
+    match &metadata.path {
+        Some(path) => Some(path.as_slice()),
+        None => None,
+    }
+}
+
+// TRUSTED: returns a field.
+#[verifier::external_body]
+fn links_of(route: &Route) -> (links: &[LinkId])
+    ensures links@ == route_links(*route),
+{
+    &route.links
+}
+
+/// The node that the actor at `addr` docks at now.
+// TRUSTED: reads the docking table; the contract only names what was read.
+#[verifier::external_body]
+async fn docking_node_now(asm: &Assembly, addr: &IpAddr) -> (dock: Option<IpAddr>)
+    ensures dock matches Some(node) ==> traffic_enters_at(*addr, node),
+{
+    docking_node_for_addr(asm, addr).await
+}
+
+// TRUSTED: asks the router; the contract only names what was read.
+#[verifier::external_body]
+fn route_still_valid(asm: &Assembly, links: &[LinkId], path: Option<&[IpAddr]>) -> (valid: bool)
+    ensures valid ==> route_up(links@, match path { Some(nodes) => Some(nodes@), None => None }),
+{
+    asm.topo_mgr.route_still_valid(links, path)
+}
+
+/// Whether an operation that can invalidate the visa overlapped its request.
+// TRUSTED: asks the mark, whose answer is proven (MarkState::overlapped); the contract only names what it was asked.
+#[verifier::external_body]
+fn mark_overlapped(asm: &Assembly, start: u64, visa: VisaReach<'_>) -> (overlapped: bool)
+    ensures !overlapped ==> none_overlapped(start, visa.endpoints@, visa.path@),
+{
+    asm.journal.mark.overlapped(start, visa)
+}
+
+// TRUSTED: builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn revoked_meanwhile(visa_id: u64) -> ServiceError {
+    ServiceError::Internal(format!("visa {visa_id}: revoked while it was issued"))
+}
+
+} // verus!
+
+impl VisaMgr {
     /// Revoke every visa still [db::CommitState::Pending] its commit check: the visa
     /// service stopped between such a visa's store and its check, so the check never
     /// decided it (zl-zipline#248). Startup calls this before the workers and the VS-API
@@ -891,7 +1010,11 @@ impl VisaMgr {
         }
         self.revoke_visa_ids(&ids).await
     }
+}
 
+verus! {
+
+impl VisaMgr {
     /// Commit-time check for a just-stored visa (zl-zipline#224). A link on its route
     /// may have gone down, or its id moved to another edge, after the route was chosen
     /// and before the visa was stored; `path` is the visa's recorded node path, against
@@ -913,24 +1036,28 @@ impl VisaMgr {
         links: &[LinkId],
         path: Option<&[IpAddr]>,
         egress: Option<IpAddr>,
-    ) -> Result<(), ServiceError> {
+    ) -> (result: Result<(), ServiceError>)
+        ensures
+            // The route is up now, and the visa is not revoked.
+            result is Ok ==> route_up(links@, match path { Some(nodes) => Some(nodes@), None => None }) && unrevoked(visa_id),
+            // A recorded path ends at the egress node.
+            result is Ok && path is Some ==> egress is Some && path->0@.len() > 0 && path->0@.last() == egress->0,
+    {
         // With a recorded path, it must end at the destination's docking node
         // (`egress`, looked up afresh): the path itself was derived from the mutable
         // router after the route was chosen, so a link id moved in between would
         // otherwise validate against a path to the wrong node.
         let ends_ok = match (path, egress) {
-            (Some(p), Some(e)) => p.last() == Some(&e),
+            (Some(p), Some(e)) => p.len() > 0 && p[p.len() - 1] == e,
             (Some(_), None) => false,
             (None, _) => true,
         };
-        if ends_ok && asm.topo_mgr.route_still_valid(links, path) {
+        if ends_ok && route_still_valid(asm, links, path) {
             // The route looks valid now, but a link may have gone down and come back
             // up since the visa was stored: its revocation pass then revoked the visa
             // already, and link recovery must not make it issuable again.
-            if !self.repo.is_issuable(visa_id) {
-                return Err(ServiceError::Internal(format!(
-                    "visa {visa_id}: revoked while it was issued"
-                )));
+            if !self.is_issuable(visa_id) {
+                return Err(revoked_meanwhile(visa_id));
             }
             return Ok(());
         }
@@ -961,19 +1088,30 @@ impl VisaMgr {
         asm: &Assembly,
         vwmd: &VisaWithMetadata,
         start: u64,
-    ) -> Result<(), ServiceError> {
+    ) -> (result: Result<(), ServiceError>)
+        ensures
+            // No operation that covers the visa's source, destination, requesting node or path overlapped the request.
+            result is Ok ==> none_overlapped(start, ends_of(vwmd.metadata), path_or_none(vwmd.metadata)),
+    {
         let metadata = &vwmd.metadata;
         let endpoints = [
             metadata.five_tuple.source_addr,
             metadata.five_tuple.dest_addr,
             metadata.requesting_node,
         ];
-        let path: Vec<IpAddr> = metadata.path.iter().flatten().copied().collect();
-        let reach = crate::journal::mark::VisaReach {
-            endpoints: &endpoints,
-            path: &path,
+        let path = match recorded_path(metadata) {
+            Some(path) => path,
+            None => &[],
         };
-        if !asm.journal.mark.overlapped(start, reach) {
+        let reach = VisaReach {
+            endpoints: &endpoints,
+            path,
+        };
+        proof {
+            assert(endpoints@ =~= ends_of(*metadata));
+            assert(path@ =~= path_or_none(*metadata));
+        }
+        if !mark_overlapped(asm, start, reach) {
             return Ok(());
         }
         Err(self
@@ -985,6 +1123,8 @@ impl VisaMgr {
     /// request is refused with. `why` names the cause in the logs and the error. If the
     /// revocation write fails, the visa is also quarantined ([VisaMgr::quarantine]): it
     /// is never handed out, and its revocation is retried.
+    // TRUSTED: writes to the store or the quarantine, and builds the error; nothing is assumed about it.
+    #[verifier::external_body]
     async fn refuse_at_commit(&self, visa_id: u64, why: &str) -> ServiceError {
         warn!(target: VISA, "visa {visa_id}: {why}; revoking it");
         if let Err(e) = self.mark_visa_revoked(visa_id).await {
@@ -996,6 +1136,20 @@ impl VisaMgr {
         ServiceError::Internal(format!("visa {visa_id}: {why}; revoked"))
     }
 
+    /// Whether the visa can still be handed out ([db::VisaRepo::is_issuable]).
+    // TRUSTED: reads the store; the contract only names what was read.
+    #[verifier::external_body]
+    fn is_issuable(&self, visa_id: u64) -> (issuable: bool)
+        ensures issuable ==> unrevoked(visa_id),
+    {
+        self.repo.is_issuable(visa_id)
+    }
+
+}
+
+} // verus!
+
+impl VisaMgr {
     /// Visas waiting to be installed on `node_addr`. Quarantined visas (see
     /// [VisaMgr::revoke_if_route_down]) are never returned; this call also retries
     /// their revocation, so housekeeping drives the retry.
@@ -1860,6 +2014,30 @@ mod spots {
         over_ipv4.five_tuple.source_addr = ipv4_address();
         over_ipv4.five_tuple.dest_addr = ipv4_address();
         runtime_assert(grant(&over_ipv4, Direction::Forward).is_none());
+    }
+
+    /// A rule's hit in direction `direction`.
+    fn hit_in(direction: Direction) -> (hit: Hit)
+        ensures hit.direction == direction,
+    {
+        Hit { match_idx: 0, direction, signal: None, route_predicate: None, route: None }
+    }
+
+    /// pdd_spot: a visa for replies is kept by the first rule that allows replies, and not by one that allows requests.
+    #[test]
+    fn spot_role_of_a_kept_visa() {
+        let both = vec![hit_in(Direction::Forward), hit_in(Direction::Reverse)];
+        runtime_assert(matches!(first_in_role(&both, Direction::Reverse), Some(1)));
+        let requests = vec![hit_in(Direction::Forward)];
+        runtime_assert(first_in_role(&requests, Direction::Reverse).is_none());
+    }
+
+    /// pdd_refute: a rule that allows only requests doesn't keep a visa for replies.
+    #[cfg(pdd_refute = "other_role_keeps_visa")]
+    #[test]
+    fn refute_other_role_keeps_visa() {
+        let requests = vec![hit_in(Direction::Forward)];
+        runtime_assert(first_in_role(&requests, Direction::Reverse).is_some()); // must fail: other_role_keeps_visa
     }
 
     /// pdd_refute: an ICMPv6 code isn't cut to one byte.
