@@ -908,6 +908,8 @@ for every policy, actor and packet:
 | `EvalContext::approve_connected` | True exactly if policy still gives the actor its role and every service it provides. |
 | `Policy::join_services_for_role` | Exactly the services policy grants an actor of that role. |
 | `build_visa` (`vs`) | A visa grants its packet's protocol, addresses and server port in the direction policy matched, and any client port for a bidirectional flow. A one-way flow keeps the packet's own ports. In a visa a client port of 0 is any port, and an ICMPv6 code of 0 any code. It carries the id, expiry and session keys it was given, and its record says who asked, for what, and what allowed it. A packet that a visa can't express exactly gets none: a server port of 0, an ICMPv6 type of 0, an ICMPv6 type or code over one byte, or ICMPv6 unless both addresses are IPv6 (operator decisions, 2026-12-28). |
+| `compute_expiration` (`vs`) | A visa expires at the soonest of: the maximum lifetime after it is granted, whatever that is set to; the expiry of each attribute that the first matching rule names, on the client or the server; the expiry of the server's list of services; the end of either actor's authentication; and the end of what is known about either actor's attributes. Never later, and never sooner. |
+| `Actor::get_authentication_expiration` | Authentication ends with the first to expire of the device's authority, the user's authority and the identity attributes the actor holds. |
 
 **Proven means "matches the contract", not "secure".** The contracts state the
 rules this document describes. If a rule is wrong, the proof holds and the
@@ -918,7 +920,10 @@ Not proven:
 - The visa preview of the `zpt` tool (`EvalContext::visa_info_for_hit`), policy
   loading, and the index of node addresses (`Policy::node_cn_for_addr`).
 - Anything else in `vs`: that `build_visa` is given the right hit, path, keys and
-  expiry, and what happens to a visa afterwards.
+  the expiry that `compute_expiration` returned, that a visa which would live under
+  30 seconds is denied, and what happens to a visa afterwards.
+- The lifetime of a bootstrap visa, a fixed 5 minutes: it is granted before the actor
+  is authenticated, so `compute_expiration` plays no part.
 - Anything in the nodes, such as how a Zode reads the fields of a visa, or in the
   compiler. That includes two things the reply rules rest on: that a node reports
   `opening` truthfully, and that the receiving Zode enforces the visa's role.

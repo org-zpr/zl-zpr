@@ -10,7 +10,8 @@
   database state.
 
 ## Proven code
-- `libeval`, and `build_visa` in `vs/src/visa_mgr.rs`, are formally proven. The
+- `libeval`, and in `vs` `build_visa` (`src/visa_mgr.rs`) and `compute_expiration`
+  (`src/visareq_worker.rs`), are formally proven. The
   rules, assumptions, examples and habits in `libeval/AGENTS.md` hold for both
   crates: a contract or an assumption changes only with the operator's approval.
 - Each crate has its own `src/verus_specs.rs`, `trusted.txt` and `verify.sh`.

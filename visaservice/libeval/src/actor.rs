@@ -173,35 +173,6 @@ impl Actor {
         }
     }
 
-    /// TODO: Figure out all the details of how we hold authentication data.
-    ///
-    /// Returns the minimum expiration time from:
-    /// - [key::DEVICE_AUTHORITY] attribute, if present.
-    /// - [key::USER_AUTHORITY] attribute, if present.
-    /// - any `identity` attributes, if present.
-    /// - ELSE: None.
-    ///
-    /// If there are no identity keys we assume there is no authentication and return None.
-    pub fn get_authentication_expiration(&self) -> Option<SystemTime> {
-        self.get_authentication_expiration_with_gate()
-            .map(|(expiry, _gate)| expiry)
-    }
-
-    /// As [Actor::get_authentication_expiration], but also names the *gate* — the
-    /// attribute key whose expiration drives the result — so callers acting on an
-    /// expiry (e.g. the auth-expiry sweep) can log which credential ran out.
-    pub fn get_authentication_expiration_with_gate(&self) -> Option<(SystemTime, String)> {
-        [key::DEVICE_AUTHORITY, key::USER_AUTHORITY]
-            .iter()
-            .copied()
-            .chain(self.identity_keys.iter().map(|k| k.as_str()))
-            .filter_map(|key| {
-                self.get_attribute(key)
-                    .map(|attr| (attr.get_expires(), key.to_string()))
-            })
-            .min_by_key(|(expiry, _key)| *expiry)
-    }
-
     pub fn is_provider(&self) -> bool {
         self.single(key::SERVICES).is_some_and(|s| !s.is_empty())
     }
@@ -268,6 +239,102 @@ impl Actor {
             }
             None => false,
         }
+    }
+
+    /// The names of the identity attributes, in order.
+    // TRUSTED: returns the `identity_keys` field.
+    #[verifier::external_body]
+    fn identity_key_names(&self) -> (names: &[String])
+        ensures texts(names@) == identity_keys(*self),
+    {
+        &self.identity_keys
+    }
+
+    /// The soonest expiration among the attributes named in `keys` that the actor holds, and the
+    /// key of the attribute that sets it: the first in `keys` if several expire together. None if
+    /// the actor holds none of them.
+    pub fn soonest_expiration(&self, keys: &[String]) -> (soonest: Option<(SystemTime, String)>)
+        ensures is_soonest(attrs(*self), texts(keys@), soonest),
+    {
+        let mut soonest: Option<(SystemTime, String)> = None;
+        for i in 0..keys.len()
+            invariant
+                // The soonest among the keys looked at so far.
+                is_soonest(attrs(*self), texts(keys@).take(i as int), soonest),
+        {
+            let ghost seen = texts(keys@).take(i as int);
+            let ghost before = soonest;
+            proof { assert(texts(keys@).take(i + 1) =~= seen.push(keys@[i as int]@)); }
+            if let Some(attr) = self.get_attribute(keys[i].as_str()) {
+                let expires = attr.get_expires();
+                let sooner = match &soonest {
+                    Some((time, _)) => expires < *time,
+                    None => true,
+                };
+                if sooner {
+                    soonest = Some((expires, keys[i].clone()));
+                    proof { assert(seen.push(keys@[i as int]@)[i as int] == keys@[i as int]@); }
+                }
+            }
+            proof {
+                // A gate among the keys seen before is still among them.
+                if let Some((_, gate)) = before {
+                    let at = choose|at: int| 0 <= at < seen.len() && seen[at] == gate@;
+                    assert(seen.push(keys@[i as int]@)[at] == gate@);
+                }
+            }
+        }
+        proof { assert(texts(keys@).take(keys@.len() as int) =~= texts(keys@)); }
+        soonest
+    }
+
+    /// TODO: Figure out all the details of how we hold authentication data.
+    ///
+    /// Returns the minimum expiration time from:
+    /// - [key::DEVICE_AUTHORITY] attribute, if present.
+    /// - [key::USER_AUTHORITY] attribute, if present.
+    /// - any `identity` attributes, if present.
+    /// - ELSE: None.
+    ///
+    /// If there are no identity keys we assume there is no authentication and return None.
+    pub fn get_authentication_expiration(&self) -> (expiry: Option<SystemTime>)
+        ensures
+            // The time of the credential that runs out first, or None if there is no credential.
+            exists|soonest: Option<(SystemTime, String)>| {
+                &&& #[trigger] is_soonest(attrs(*self), authentication_keys(*self), soonest)
+                &&& expiry == match soonest { Some((time, _)) => Some(time), None => None }
+            },
+    {
+        match self.get_authentication_expiration_with_gate() {
+            Some((expiry, _gate)) => Some(expiry),
+            None => None,
+        }
+    }
+
+    /// As [Actor::get_authentication_expiration], but also names the *gate* — the
+    /// attribute key whose expiration drives the result — so callers acting on an
+    /// expiry (e.g. the auth-expiry sweep) can log which credential ran out.
+    pub fn get_authentication_expiration_with_gate(&self) -> (soonest: Option<(SystemTime, String)>)
+        ensures is_soonest(attrs(*self), authentication_keys(*self), soonest),
+    {
+        let mut keys = vec![key::DEVICE_AUTHORITY.to_string(), key::USER_AUTHORITY.to_string()];
+        let names = self.identity_key_names();
+        for i in 0..names.len()
+            invariant
+                texts(names@) == identity_keys(*self),
+                // The two authorities, then the identity attributes looked at so far.
+                texts(keys@) =~= seq![key::DEVICE_AUTHORITY@, key::USER_AUTHORITY@]
+                    + texts(names@).take(i as int),
+        {
+            let ghost before = texts(keys@);
+            keys.push(names[i].clone());
+            proof {
+                assert(texts(keys@) =~= before.push(names@[i as int]@));
+                assert(texts(names@).take(i + 1) =~= texts(names@).take(i as int).push(names@[i as int]@));
+            }
+        }
+        proof { assert(texts(keys@) =~= authentication_keys(*self)); }
+        self.soonest_expiration(&keys)
     }
 
     /// The attributes that are not the result of an earlier policy decision: all but
@@ -1107,4 +1174,81 @@ mod tests {
         got.sort_by(|a, b| a.get_key().cmp(b.get_key()));
         assert_eq!(got, kept);
     }
+}
+
+/// Concrete answers of [Actor::get_authentication_expiration_with_gate]. The verifier derives each one from the contract
+/// alone, and `cargo test` checks the real code gives it.
+#[cfg(test)]
+mod expiry_spots {
+    use super::*;
+    use std::time::Duration;
+    use vstd::pervasive::runtime_assert;
+
+    verus! {
+
+    // TRUSTED: test fixture; `secs` seconds after the epoch.
+    #[verifier::external_body]
+    fn at(secs: u32) -> (time: SystemTime)
+        ensures instant(time) == secs * 1_000_000_000,
+    {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs.into())
+    }
+
+    // TRUSTED: test fixture; an actor whose device is authenticated until `device`, and whose one identity attribute
+    // `id` lasts until `id`.
+    #[verifier::external_body]
+    fn authenticated(device: SystemTime, id: SystemTime) -> (actor: Actor)
+        ensures
+            attrs(actor).dom() == set![key::DEVICE_AUTHORITY@, "id"@],
+            attr_expires(attrs(actor)[key::DEVICE_AUTHORITY@]) == instant(device),
+            attr_expires(attrs(actor)["id"@]) == instant(id),
+            identity_keys(actor) == seq!["id"@],
+    {
+        let mut actor = Actor::new();
+        actor.add_attribute(Attribute::builder(key::DEVICE_AUTHORITY).expires(device).value("x")).unwrap();
+        actor.add_attribute(Attribute::builder("id").expires(id).value("x")).unwrap();
+        actor.add_identity_key(0, "id").unwrap();
+        actor
+    }
+
+    /// When the authentication of an [authenticated] actor runs out: with whichever credential does first.
+    fn runs_out(device: SystemTime, id: SystemTime) -> (expiry: SystemTime)
+        ensures instant(expiry) == if instant(device) < instant(id) { instant(device) } else { instant(id) },
+    {
+        let actor = authenticated(device, id);
+        proof {
+            reveal_strlit("id");
+            reveal_strlit("device.zpr.authority");
+            reveal_strlit("user.zpr.authority");
+            let keys = authentication_keys(actor);
+            assert(keys[0] == key::DEVICE_AUTHORITY@ && keys[1] == key::USER_AUTHORITY@ && keys[2] == "id"@);
+            assert(attrs(actor).contains_key(keys[0]) && attrs(actor).contains_key(keys[2]));
+        }
+        match actor.get_authentication_expiration_with_gate() {
+            Some((expiry, _)) => expiry,
+            None => {
+                runtime_assert(false);
+                device
+            },
+        }
+    }
+
+    /// pdd_spot: authentication runs out with the credential that expires first, be it the device's or the identity's.
+    #[test]
+    fn spot_first_credential_ends_authentication() {
+        let expiry = runs_out(at(1500), at(1200));
+        runtime_assert(!(expiry < at(1200)) && !(at(1200) < expiry));
+        let expiry = runs_out(at(1100), at(1200));
+        runtime_assert(!(expiry < at(1100)) && !(at(1100) < expiry));
+    }
+
+    /// pdd_refute: authentication does not last as long as the device's if the identity expires sooner.
+    #[cfg(pdd_refute = "authentication_outlives_identity")]
+    #[test]
+    fn refute_authentication_outlives_identity() {
+        let expiry = runs_out(at(1500), at(1200));
+        runtime_assert(!(expiry < at(1500))); // must fail: authentication_outlives_identity
+    }
+
+    } // verus!
 }

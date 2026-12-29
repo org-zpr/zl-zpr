@@ -1,3 +1,6 @@
+src/actor.rs: #[verifier::external_body] fn at(secs: u32) -> (time: SystemTime)
+src/actor.rs: #[verifier::external_body] fn authenticated(device: SystemTime, id: SystemTime) -> (actor: Actor)
+src/actor.rs: #[verifier::external_body] fn identity_key_names(&self) -> (names: &[String])
 src/actor.rs: #[verifier::external_body] pub(crate) fn fingerprint(&self) -> (text: String)
 src/actor.rs: #[verifier::external_body] pub(crate) fn unstamped_attributes(&self) -> (claims: Vec<Attribute>)
 src/attribute.rs: #[verifier::external_body] pub(crate) fn stamp(key: &str, value: &str) -> (attr: Attribute)
@@ -24,6 +27,7 @@ src/eval_log.rs: #[verifier::external_body] pub(crate) fn trying_rule(idx: usize
 src/joinpolicy.rs: #[verifier::external_body] pub(crate) fn expressions(&self) -> (exps: &[AttrExp])
 src/joinpolicy.rs: #[verifier::external_body] pub(crate) fn granted(&self) -> (services: &[String])
 src/joinpolicy.rs: #[verifier::external_body] pub(crate) fn makes_node(&self) -> (node: bool)
+src/policy.rs: #[verifier::external_body] fn one_rule() -> (policy: Policy)
 src/policy.rs: #[verifier::external_body] pub(crate) fn join_policies(&self) -> (joins: &[JPolicy])
 src/policy.rs: broadcast use vstd::std_specs::hash::group_hash_axioms;
 src/policy.rs: broadcast use vstd::std_specs::hash::group_hash_axioms;
@@ -61,10 +65,12 @@ src/verus_specs.rs: #[verifier::opaque] pub open spec fn source_port(request: Pa
 src/verus_specs.rs: pub assume_specification<'a>[ Actor::get_attribute ](actor: &'a Actor, key: &str) -> (attr: Option<&'a Attribute>)
 src/verus_specs.rs: pub assume_specification<'a>[ Policy::lookup_identity_keys ](policy: &'a Policy) -> (keys: Vec<&'a str>)
 src/verus_specs.rs: pub assume_specification[ <Attribute as Clone>::clone ](attr: &Attribute) -> (copy: Attribute)
+src/verus_specs.rs: pub assume_specification[ <SystemTime as PartialOrd>::partial_cmp ](a: &SystemTime, b: &SystemTime) -> (order: Option<Ordering>)
 src/verus_specs.rs: pub assume_specification[ Actor::add_attribute ](actor: &mut Actor, attr: Attribute) -> (result: Result<(), AttributeError>)
 src/verus_specs.rs: pub assume_specification[ Actor::add_identity_key ](actor: &mut Actor, order: usize, key: &str) -> (result: Result<(), AttributeError>)
 src/verus_specs.rs: pub assume_specification[ Actor::new ]() -> (actor: Actor)
 src/verus_specs.rs: pub assume_specification[ Actor::set_services ](actor: &mut Actor, services: HashSet<String>)
+src/verus_specs.rs: pub assume_specification[ Attribute::get_expires ](attr: &Attribute) -> (expiry: SystemTime)
 src/verus_specs.rs: pub assume_specification[ Attribute::get_key ](attr: &Attribute) -> (key: &str)
 src/verus_specs.rs: pub assume_specification[ Attribute::get_value ](attr: &Attribute) -> (values: &[String])
 src/verus_specs.rs: pub assume_specification[ Attribute::is_expired_at ](attr: &Attribute, now: SystemTime) -> (expired: bool)
