@@ -133,16 +133,12 @@ pub struct VisaWithMetadata {
     pub metadata: db::VisaMetadata,
 }
 
-} // verus!
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VCtx {
     Ingress,
     Intermediary,
     Egress,
 }
-
-verus! {
 
 /// Build the visa `visa_id` for `pdesc` as `hit` allows it, requested by `requesting_node`,
 /// with its metadata: its dock PEP (any client port for a bidirectional flow), `path`, the
@@ -304,6 +300,8 @@ pub enum VisaRecheck {
     Revoke,
 }
 
+verus! {
+
 /// Node path for `route` in flow order: the node the packets enter the fabric at first,
 /// then every node they traverse, ending at the node serving the destination. `None` for a
 /// direct route -- nothing is forwarded, so there is no path worth recording.
@@ -318,6 +316,8 @@ pub enum VisaRecheck {
 ///
 /// Mirrors exactly what `create_visa` stores in `metadata.path`, so a re-derived path can
 /// be compared against a stored one.
+// TRUSTED: asks the router; nothing is assumed about the path.
+#[verifier::external_body]
 async fn path_for_flow(
     asm: &Assembly,
     source_addr: &IpAddr,
@@ -333,6 +333,8 @@ async fn path_for_flow(
     };
     path_from_ingress(asm, ingress, route)
 }
+
+} // verus!
 
 /// [path_for_flow] for a source whose docking node `ingress` the caller has
 /// resolved already. Reads memory only.
@@ -457,7 +459,11 @@ impl VisaMgr {
             horizons: Arc::new(Mutex::new(GrantHorizons::new())),
         }
     }
+}
 
+verus! {
+
+impl VisaMgr {
     /// To "actualize" a visa means to adjust it for the context in which it is deployed.
     /// The contexts are:
     /// - On an ingress node we send a full visa which may also have forwarding instuctions
@@ -476,11 +482,17 @@ impl VisaMgr {
         &self,
         mut visa: Visa,
         target_node: &IpAddr,
-    ) -> Result<Visa, ServiceError> {
+    ) -> (result: Result<Visa, ServiceError>)
+        ensures
+            // The copy has the visa's id and expiry, and grants the same or, on a node that only forwards, nothing.
+            result matches Ok(copy) ==> {
+                &&& copy.issuer_id == visa.issuer_id
+                &&& copy.expires == visa.expires
+                &&& copy.dock_pep == visa.dock_pep || copy.dock_pep is None
+            },
+    {
         self.record_grant_horizon(visa.issuer_id, target_node);
-        let md = self.repo.get_visa_metadata_by_id(visa.issuer_id)?;
-
-        let Some(path) = md.path.as_ref() else {
+        let Some(path) = self.path_of(visa.issuer_id)? else {
             return Ok(visa);
         };
         if path.len() < 2 {
@@ -492,9 +504,9 @@ impl VisaMgr {
         // on it: packets enter at the front and leave at the back. Deliberately NOT keyed off
         // `md.requesting_node` -- the requester is not always the ingress node, and treating
         // it as one told the destination node to forward the flow back towards its source.
-        let vctx = if path.first().unwrap() == target_node {
+        let vctx = if path[0] == *target_node {
             VCtx::Ingress
-        } else if path.last().unwrap() == target_node {
+        } else if path[path.len() - 1] == *target_node {
             VCtx::Egress
         } else {
             VCtx::Intermediary
@@ -503,7 +515,7 @@ impl VisaMgr {
         // Every node's copy names the node before it on the path: the only node it may accept
         // a StreamIdRequest for this visa from (zl-zipline#245). The ingress node is first on
         // the path, so its copy has none -- the flow starts there.
-        visa.prev_hop = prev_hop_in_path(path, target_node).copied();
+        visa.prev_hop = prev_hop(&path, target_node);
 
         match vctx {
             // The flow terminates here, so there is nothing to forward: the full visa, with
@@ -514,15 +526,11 @@ impl VisaMgr {
             // A forwards to B, B to C, C to D. Only the visa contents differ: the ingress
             // node also docks the flow, an intermediary purely relays it.
             VCtx::Ingress | VCtx::Intermediary => {
-                let Some(next_hop) = next_hop_in_path(path, target_node) else {
-                    error!(target: VISA, "error actualizing visa for node {target_node} on path {path:?}: no next_hop found");
-                    return Err(ServiceError::Internal(format!("failed to actualize visa")));
+                let Some(next_hop) = next_hop(&path, target_node) else {
+                    return Err(no_next_hop(&path, target_node));
                 };
-                let fpep = FwdPep {
-                    next_hop: *next_hop,
-                    style: FwdPepStyle::OneWay, // TODO: Not sure when to set this to symmetric.
-                };
-                if vctx == VCtx::Ingress {
+                let fpep = forward_to(next_hop);
+                if matches!(vctx, VCtx::Ingress) {
                     visa.fwd_pep = Some(fpep);
                     Ok(visa)
                 } else {
@@ -532,6 +540,60 @@ impl VisaMgr {
         }
     }
 
+    /// Record that a copy of `visa_id` for `node` may land there until one
+    /// [config::GRANT_HORIZON] from now ([GrantHorizons]). A path that decides whether a
+    /// copy goes out must record this before it decides: a revoke acked between the
+    /// decision and the record would otherwise find no horizon and be torn down, while
+    /// the copy still goes out after it.
+    // TRUSTED: records a time in memory; no contract mentions it.
+    #[verifier::external_body]
+    fn record_grant_horizon(&self, visa_id: u64, node: &IpAddr) {
+        self.horizons
+            .lock()
+            .unwrap()
+            .handed_out
+            .insert((visa_id, *node), Instant::now() + config::GRANT_HORIZON);
+    }
+
+    /// The recorded path of a live visa, in flow order; `None` if it is not forwarded.
+    // TRUSTED: reads the store; nothing is assumed about the path.
+    #[verifier::external_body]
+    fn path_of(&self, visa_id: u64) -> Result<Option<Vec<IpAddr>>, ServiceError> {
+        Ok(self.repo.get_visa_metadata_by_id(visa_id)?.path)
+    }
+}
+
+// TRUSTED: searches a list; nothing is assumed about the result.
+#[verifier::external_body]
+fn prev_hop(path: &[IpAddr], target_node: &IpAddr) -> Option<IpAddr> {
+    prev_hop_in_path(path, target_node).copied()
+}
+
+// TRUSTED: searches a list; nothing is assumed about the result.
+#[verifier::external_body]
+fn next_hop(path: &[IpAddr], target_node: &IpAddr) -> Option<IpAddr> {
+    next_hop_in_path(path, target_node).copied()
+}
+
+// TRUSTED: a struct literal; no contract mentions it.
+#[verifier::external_body]
+fn forward_to(next_hop: IpAddr) -> FwdPep {
+    FwdPep {
+        next_hop,
+        style: FwdPepStyle::OneWay, // TODO: Not sure when to set this to symmetric.
+    }
+}
+
+// TRUSTED: writes to the log and builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn no_next_hop(path: &[IpAddr], target_node: &IpAddr) -> ServiceError {
+    error!(target: VISA, "error actualizing visa for node {target_node} on path {path:?}: no next_hop found");
+    ServiceError::Internal("failed to actualize visa".into())
+}
+
+} // verus!
+
+impl VisaMgr {
     /// The visas for the `register_vss` reply of `node_addr`, which has just registered
     /// its VSS at `vss_addr`: only the node's copy of a NEW VS->VSS visa (J5b, see
     /// [crate::core_visas::issue_vss_visa]).
@@ -654,7 +716,11 @@ impl VisaMgr {
             SystemTime::now() + BOOTSTRAP_VISA_LIFETIME,
         )
     }
+}
 
+verus! {
+
+impl VisaMgr {
     /// Placeholder implementation, called concurrently.
     /// Called after making use of libeval to check policy.
     /// No checking to see if visa already exists.
@@ -686,9 +752,24 @@ impl VisaMgr {
         vinst: u64,
         expiration_time: SystemTime,
         commit_generation: u64,
-    ) -> Result<VisaWithMetadata, ServiceError> {
+    ) -> (result: Result<VisaWithMetadata, ServiceError>)
+        ensures
+            // The visa grants the packet in the hit's direction and no more, until the time it was given.
+            result matches Ok(created) ==> grants_packet(created.visa, *pdesc, hit.direction)
+                && created.visa.dock_pep is Some && created.visa.expires == expiration_time,
+            // Its record says who asked, for which packet and role, and under which policy.
+            result matches Ok(created) ==> {
+                &&& created.metadata.requesting_node == *requesting_node
+                &&& created.metadata.five_tuple == pdesc.five_tuple
+                &&& created.metadata.direction == hit.direction
+                &&& created.metadata.policy_version == policy_version
+                &&& created.metadata.created_vinst == vinst
+            },
+            // It passed the checks that follow its storing: its route is up and no revocation overlapped the request.
+            result matches Ok(created) ==> passed_commit_checks(created.visa.issuer_id, commit_generation),
+    {
         let path = path_for_flow(asm, &pdesc.five_tuple.source_addr, route).await?;
-        let visa_id = self.repo.get_next_visa_id().await?;
+        let visa_id = self.next_visa_id().await?;
         let vwmd = build_visa(
             visa_id,
             session_key_for(asm, pdesc).await?,
@@ -701,8 +782,22 @@ impl VisaMgr {
             vinst,
             expiration_time,
         )?;
-        // Stored pending the commit checks below, so withheld from delivery until they
-        // pass; every node on the path, the requesting one too, starts pending install.
+        self.store_pending(&vwmd).await?;
+        self.run_commit_checks(asm, &vwmd, route, commit_generation).await?;
+        Ok(vwmd)
+    }
+
+    // TRUSTED: a counter in the store; no contract mentions the number.
+    #[verifier::external_body]
+    async fn next_visa_id(&self) -> Result<u64, ServiceError> {
+        Ok(self.repo.get_next_visa_id().await?)
+    }
+
+    /// Store a new visa pending its commit checks, so withheld from delivery until they
+    /// pass; every node on the path, the requesting one too, starts pending install.
+    // TRUSTED: writes to the store; nothing is assumed about it.
+    #[verifier::external_body]
+    async fn store_pending(&self, vwmd: &VisaWithMetadata) -> Result<(), ServiceError> {
         self.repo
             .store_visa(
                 &vwmd.visa,
@@ -711,13 +806,29 @@ impl VisaMgr {
                 db::CommitState::Pending,
             )
             .await?;
-        info!("created visa {visa_id}");
+        info!("created visa {}", vwmd.visa.issuer_id);
+        Ok(())
+    }
 
+    /// Check a visa that was just stored, and make it deliverable if it passes: its route
+    /// is up, and no control operation since `commit_generation` may have missed it. If
+    /// not, it is revoked (or quarantined), stays pending, and its request fails.
+    // TRUSTED: the checks are not proven yet; the contract only names that they passed.
+    #[verifier::external_body]
+    async fn run_commit_checks(
+        &self,
+        asm: &Assembly,
+        vwmd: &VisaWithMetadata,
+        route: &Route,
+        commit_generation: u64,
+    ) -> (result: Result<(), ServiceError>)
+        ensures result is Ok ==> passed_commit_checks(vwmd.visa.issuer_id, commit_generation),
+    {
         // Test seam (zl-zipline#248): a revocation landing right after the store.
         // Compiled out of release.
         #[cfg(test)]
         crate::visareq_worker::race_gate::pause_if_gated(
-            requesting_node,
+            &vwmd.metadata.requesting_node,
             crate::visareq_worker::race_gate::Point::AfterStore,
         )
         .await;
@@ -726,7 +837,7 @@ impl VisaMgr {
         // must also still end where the destination is docked now.
         let egress = match &vwmd.metadata.path {
             Some(_) => {
-                crate::visa_policy::docking_node_for_addr(asm, &pdesc.five_tuple.dest_addr).await
+                crate::visa_policy::docking_node_for_addr(asm, &vwmd.metadata.five_tuple.dest_addr).await
             }
             None => None,
         };
@@ -741,16 +852,19 @@ impl VisaMgr {
             .await;
         if checked.is_ok() {
             checked = self
-                .check_commit_overlap(asm, &vwmd, commit_generation)
+                .check_commit_overlap(asm, vwmd, commit_generation)
                 .await;
         }
         if checked.is_ok() {
             checked = self.mark_committed(vwmd.visa.issuer_id).await;
         }
-        // Deliverable if it passed; revoked (or quarantined), and still pending, if not.
-        checked.map(|()| vwmd)
+        checked
     }
+}
 
+} // verus!
+
+impl VisaMgr {
     /// Mark a visa that passed its commit checks committed ([db::CommitState]), making it
     /// deliverable. A visa that cannot be marked stays withheld, so its request is
     /// refused and the visa revoked ([VisaMgr::refuse_at_commit]).
@@ -951,19 +1065,6 @@ impl VisaMgr {
             }),
             _ => true,
         }
-    }
-
-    /// Record that a copy of `visa_id` for `node` may land there until one
-    /// [config::GRANT_HORIZON] from now ([GrantHorizons]). A path that decides whether a
-    /// copy goes out must record this before it decides: a revoke acked between the
-    /// decision and the record would otherwise find no horizon and be torn down, while
-    /// the copy still goes out after it.
-    fn record_grant_horizon(&self, visa_id: u64, node: &IpAddr) {
-        self.horizons
-            .lock()
-            .unwrap()
-            .handed_out
-            .insert((visa_id, *node), Instant::now() + config::GRANT_HORIZON);
     }
 
     /// Whether `visa_id` may still be granted to `node_addr`: staged there as
@@ -1484,6 +1585,8 @@ impl VisaMgr {
     }
 }
 
+verus! {
+
 /// The session key for a visa on `pdesc`: the source actor's A2A DH public key as the ingress
 /// key and the destination actor's as the egress key, or no keys at all unless both actors
 /// sent one.
@@ -1496,6 +1599,8 @@ impl VisaMgr {
 /// no authenticated key yet ([VisaMgr::bootstrap_visa]). So none of them does. The
 /// traffic on these flows is the VS-API and VSS connections, which run over TLS of their
 /// own. (Neither TLS client verifies the server's certificate yet: see `vss_worker`.)
+// TRUSTED: reads the actors' public keys; nothing is assumed about the keys.
+#[verifier::external_body]
 async fn session_key_for(asm: &Assembly, pdesc: &PacketDesc) -> Result<KeySet, ServiceError> {
     if is_node_vs_flow(asm, pdesc).await? {
         return Ok(KeySet::new(&[], &[]));
@@ -1507,6 +1612,8 @@ async fn session_key_for(asm: &Assembly, pdesc: &PacketDesc) -> Result<KeySet, S
     }
     Ok(KeySet::new(&ingress_key, &egress_key))
 }
+
+} // verus!
 
 /// True if `pdesc` runs between the visa service and a node, in either direction: the flows
 /// of a node's core visas (`core_visas`).
@@ -1536,12 +1643,22 @@ async fn a2a_dh_pubkey_bytes(asm: &Assembly, addr: &IpAddr) -> Result<Vec<u8>, S
     }
 }
 
-fn to_forwarding_visa(mut visa: Visa, fwd_pep: FwdPep) -> Visa {
+verus! {
+
+/// `visa` as a node gets it that only forwards the flow: without what it grants.
+fn to_forwarding_visa(mut visa: Visa, fwd_pep: FwdPep) -> (forwarding: Visa)
+    ensures
+        forwarding.issuer_id == visa.issuer_id,
+        forwarding.expires == visa.expires,
+        forwarding.dock_pep is None,
+{
     visa.visa_type = VisaType::ForwardOnly;
     visa.dock_pep = None;
     visa.fwd_pep = Some(fwd_pep);
     visa
 }
+
+} // verus!
 
 /// The node that hands off to `target_node` on `path`: the one before it, since the path runs
 /// in flow order. `None` if `target_node` is the ingress node or is not on the path at all.

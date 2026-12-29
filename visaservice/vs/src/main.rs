@@ -62,6 +62,7 @@ mod visa_mgr;
 mod visa_policy;
 mod visa_reconciler;
 mod visareq_worker;
+mod vreq_log;
 mod vsapi_worker;
 mod vss;
 mod vss_mgr;
