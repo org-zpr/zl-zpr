@@ -2264,8 +2264,7 @@ mod tests {
 
     /// A node whose attributes from a queryable service are unknown at their
     /// deadline, holding nothing from it, has its visas revoked unjudged --
-    /// here one to the visa service's address, whose other end is not
-    /// stored, so judged it would be kept -- but keeps its join, its core
+    /// here one to the visa service's address -- but keeps its join, its core
     /// visas, and its bootstrap visa as its peering decides (none authorizes
     /// it here).
     #[tokio::test]

@@ -576,7 +576,7 @@ fn plan(
     // stored record, with the services restamped above if they changed. The
     // nodes' approval and the ends of every visa are judged on it alike. An
     // actor whose record does not decode is an error here, never an absent
-    // actor: a visa of it is revoked, not skipped as unresolved.
+    // actor. A visa of either is revoked.
     let judged_at = |addr: &IpAddr| -> Result<Option<Actor>, ServiceError> {
         let actor = match updates.get(addr) {
             Some(actor) => Some(actor.clone()),
@@ -1764,8 +1764,8 @@ pub(crate) mod tests {
 
     /// Unknown means no, for a node as for any actor: an install that changes
     /// a trusted service the node holds an attribute from revokes its visas
-    /// unjudged -- here one to the visa service's address, whose other end
-    /// is not stored, so judged it would be kept -- except its core visas,
+    /// unjudged -- here one the new policy allows, so judged it would be kept,
+    /// and one to the visa service's address -- except its core visas,
     /// which follow its join, and its bootstrap visa, which its peering
     /// decides (none authorizes it here).
     #[tokio::test]
@@ -1775,9 +1775,11 @@ pub(crate) mod tests {
             attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
         give_attrfile_attr(&asm, node).await;
         let [vsapi, vss, reply, bootstrap, other] = node_visas(&asm, node).await;
+        let web = visa_to_provider(&asm, node, node, 80).await;
         install_policy(&asm, attr_policy(7200)).await;
 
         let revoked = revoked_on(&asm, &node).await;
+        assert!(revoked.contains(&web), "the allowed visa is revoked");
         assert!(revoked.contains(&other), "the other visa is revoked");
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
@@ -1842,20 +1844,9 @@ pub(crate) mod tests {
         )
     }
 
-    /// A trusted service an install drops is absent, not unknown: nothing
-    /// will refresh what it vouched for, and under the candidate that is
-    /// unvouched (zl-zipline#366). So the install judges the visas of an
-    /// actor holding an attribute from it, rather than revoking them
-    /// unjudged: the visa whose allow keys on that attribute is revoked,
-    /// though another declared service vends an attribute of the same name
-    /// and the rule matches it, and one open to every client is kept.
-    #[tokio::test]
-    async fn test_an_install_dropping_a_trusted_service_judges_its_actors_visas() {
-        use crate::test_helpers::try_create_visa_on_route;
-        use libeval::route::Route;
-        let dir = tempfile::tempdir().unwrap();
-        let (asm, _attrs, node, web) = attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
-        // The provider offers `svc:mail` too, and the client holds a visa to it.
+    /// Make the provider of [attr_visa_fixture] offer `svc:mail` too, and
+    /// store a visa to it for `client`, docked at `node`. Returns the visa.
+    async fn mail_visa(asm: &Arc<Assembly>, node: IpAddr, client: IpAddr) -> u64 {
         let mut provider = asm
             .actor_mgr
             .get_actor_by_zpr_addr(&fixture_provider())
@@ -1867,18 +1858,39 @@ pub(crate) mod tests {
             .update_actor(&provider, &Default::default())
             .await
             .unwrap();
+        visa_to_provider(asm, node, client, 25).await
+    }
+
+    /// Store a visa for `client`, docked at `node`, to TCP `port` of the
+    /// provider of [attr_visa_fixture]. Returns the visa.
+    async fn visa_to_provider(asm: &Arc<Assembly>, node: IpAddr, client: IpAddr, port: u16) -> u64 {
+        use crate::test_helpers::try_create_visa_on_route;
+        use libeval::route::Route;
         let vinst = asm.policy_mgr.get_current_snapshot().vinst();
         let pdesc = zpr::vsapi_types::PacketDesc::new_tcp(
-            "fd5a:5052:4000::a",
-            "fd5a:5052:4000::b",
+            &client.to_string(),
+            &fixture_provider().to_string(),
             1234,
-            25,
+            port,
         )
         .unwrap();
-        let mail =
-            try_create_visa_on_route(&asm, &node, &pdesc, vinst, &Route::new_direct(node.into()))
-                .await
-                .unwrap();
+        try_create_visa_on_route(asm, &node, &pdesc, vinst, &Route::new_direct(node.into()))
+            .await
+            .unwrap()
+    }
+
+    /// A trusted service an install drops is absent, not unknown: nothing
+    /// will refresh what it vouched for, and under the candidate that is
+    /// unvouched (zl-zipline#366). So the install judges the visas of an
+    /// actor holding an attribute from it, rather than revoking them
+    /// unjudged: the visa whose allow keys on that attribute is revoked,
+    /// though another declared service vends an attribute of the same name
+    /// and the rule matches it, and one open to every client is kept.
+    #[tokio::test]
+    async fn test_an_install_dropping_a_trusted_service_judges_its_actors_visas() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, node, web) = attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let mail = mail_visa(&asm, node, fixture_client()).await;
 
         install_policy(&asm, policy_without_attrfile(dir.path())).await;
         assert!(
@@ -1926,9 +1938,10 @@ pub(crate) mod tests {
     /// service the current policy declares is the one dropped, so on the
     /// services both policies declare the node is not unknown. It keeps the
     /// node's core visas, lets its peering decide its bootstrap visa (none
-    /// authorizes it here), and keeps its other visa, which does not rest on
-    /// the dropped attribute (its far end, the visa service's address, is
-    /// not stored).
+    /// authorizes it here), and judges its other visas: it keeps the one the
+    /// candidate allows, which does not rest on the dropped attribute, and
+    /// revokes the one whose far end has no actor (the fixture stores none
+    /// for the visa service).
     #[tokio::test]
     async fn test_an_install_dropping_a_trusted_service_keeps_a_nodes_core_visas() {
         let dir = tempfile::tempdir().unwrap();
@@ -1936,10 +1949,15 @@ pub(crate) mod tests {
             attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
         give_attrfile_attr(&asm, node).await;
         let [vsapi, vss, reply, bootstrap, other] = node_visas(&asm, node).await;
+        let mail = mail_visa(&asm, node, node).await;
         install_policy(&asm, policy_without_attrfile(dir.path())).await;
 
         let revoked = revoked_on(&asm, &node).await;
-        assert!(!revoked.contains(&other), "the other visa is judged, kept");
+        assert!(!revoked.contains(&mail), "the allowed visa is judged, kept");
+        assert!(
+            revoked.contains(&other),
+            "the visa without an actor is revoked"
+        );
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
         assert!(!revoked.contains(&reply), "the VSS reply visa is kept");

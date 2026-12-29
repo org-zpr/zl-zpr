@@ -915,7 +915,7 @@ for every policy, actor and packet:
 | `VisaMgr::create_visa` (`vs`) | The visa is for the hit and the expiry it was given, and is returned only after the commit checks passed. |
 | `VisaMgr::run_commit_checks` and the two checks it calls (`vs`) | A stored visa becomes deliverable only after both checks passed: its route is up, its path ends where the destination docks, it is not revoked, and the mark knows of no overlapping operation on its source, destination, requesting node or path. |
 | `MarkState`, the in-progress mark (`vs`) | An operation that covers the visa and was in progress when the request read the mark, or began since, is never missed. A request is refused only for such an operation, or if the mark can't tell: more than 65,536 operations ended meanwhile, or the request no longer holds its reading. |
-| `visa_verdict` (`vs`) | A live visa is kept only if policy still allows its packet in the visa's own role, on its stored path. A bootstrap visa is kept only while the relay's peering authorizes it. A visa is left unjudged only if one of its addresses has no actor. |
+| `visa_verdict` (`vs`) | A live visa is kept only if policy still allows its packet in the visa's own role, on its stored path. So one without an actor at either address is never kept (operator decision, 2026-12-29). A bootstrap visa is kept only while the relay's peering authorizes it. |
 | `VisaMgr::actualize_visa_for_target_node` (`vs`) | A node's copy has the visa's id and expiry. It grants what the visa grants or, on a node that only forwards, nothing. |
 | `Actor::get_authentication_expiration` | Authentication ends with the first to expire of the device's authority, the user's authority and the identity attributes the actor holds. |
 
@@ -938,8 +938,6 @@ Not proven:
   invalidate, before it reads the visa set, and holding it until it is applied. Tests
   check that for each operation; no proof does.
 - Which live visas an operation judges, and that it revokes those it must.
-- That a visa left unjudged should be kept. A visa with an address that has no actor is
-  kept until it expires, unless the operation that removed the actor revokes it.
 - Anything else in `vs`, such as the delivery of visas to the other nodes on the path.
 - The lifetime of a bootstrap visa, a fixed 5 minutes: it is granted before the actor
   is authenticated, so `compute_expiration` plays no part.

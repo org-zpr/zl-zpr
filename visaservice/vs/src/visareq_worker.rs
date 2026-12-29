@@ -3185,11 +3185,11 @@ mod request_spots {
         runtime_assert(!matches!(verdict, Ok(VisaRecheck::AllowSameRoute)));
     }
 
-    /// pdd_refute: it isn't revoked either: it is left unjudged.
-    #[cfg(pdd_refute = "unjudged_is_revoked")]
-    async fn refute_unjudged_is_revoked() {
+    /// pdd_refute: a visa between addresses without actors isn't kept.
+    #[cfg(pdd_refute = "kept_without_actors")]
+    async fn refute_kept_without_actors() {
         let verdict = verdict_without_actors().await;
-        runtime_assert(matches!(verdict, Ok(VisaRecheck::Revoke))); // must fail: unjudged_is_revoked
+        runtime_assert(matches!(verdict, Ok(VisaRecheck::AllowSameRoute))); // must fail: kept_without_actors
     }
 
     /// pdd_spot: a hit without a route takes the default route.

@@ -298,12 +298,10 @@ fn unsupported_packet(pdesc: &PacketDesc) -> ServiceError {
 /// Outcome of re-checking an existing visa against a newer policy snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisaRecheck {
-    /// An actor could not be resolved; skip the visa.
-    SkipUnresolvedActor,
     /// Still allowed and the selected route is unchanged.
     AllowSameRoute,
-    /// Denied, allowed only in the other role, or allowed but the selected route
-    /// changed -- revoke.
+    /// Denied, no actor at one of its addresses, allowed only in the other role,
+    /// or allowed but the selected route changed -- revoke.
     Revoke,
 }
 
@@ -372,6 +370,8 @@ fn path_from_ingress(
 /// kept only if policy still allows its packet in the visa's own role
 /// (`metadata.direction`: for requests or for replies), and on its stored
 /// path. An allow in the other role does not count: it would give another visa.
+/// Without an actor at one of its addresses there is nothing to allow, so the
+/// visa is revoked (operator decision, 2026-12-29).
 ///
 /// ## Errors
 /// An evaluation error, or the error of `actor_at`.
@@ -387,22 +387,17 @@ pub(crate) fn visa_verdict(
     ensures
         // A bootstrap visa is always judged, and is kept only while the relay's peering authorizes it.
         metadata.zpl@ == BOOTSTRAP_VISA_ZPL@ ==> {
-            &&& result matches Ok(verdict) && !(verdict is SkipUnresolvedActor)
+            &&& result is Ok
             &&& result matches Ok(VisaRecheck::AllowSameRoute) ==> peering_authorizes(*psnap, *metadata)
         },
         // Any other visa is kept only if policy still allows its packet in the visa's own role, between the actors at its
-        // two addresses, and on its stored path.
+        // two addresses, and on its stored path. So one without an actor at either address is never kept.
         (metadata.zpl@ != BOOTSTRAP_VISA_ZPL@ && result == Ok::<_, ServiceError>(VisaRecheck::AllowSameRoute)) ==>
             exists|src: Actor, dst: Actor| {
                 &&& actor_at.ensures((&metadata.five_tuple.source_addr,), Ok(Some(src)))
                 &&& actor_at.ensures((&metadata.five_tuple.dest_addr,), Ok(Some(dst)))
                 &&& #[trigger] still_allowed(*metadata, src, dst, snapshot_policy(*psnap))
             },
-        // A visa is left unjudged only if there is no actor at one of its addresses.
-        result matches Ok(VisaRecheck::SkipUnresolvedActor) ==> {
-            ||| actor_at.ensures((&metadata.five_tuple.source_addr,), Ok(None))
-            ||| actor_at.ensures((&metadata.five_tuple.dest_addr,), Ok(None))
-        },
 {
     if metadata.zpl.as_str() == BOOTSTRAP_VISA_ZPL {
         // Its path is stitched from the peering and never moves, so "same route" holds
@@ -426,7 +421,7 @@ pub(crate) fn visa_verdict(
     let src_zpr = metadata.five_tuple.source_addr;
     let dst_zpr = metadata.five_tuple.dest_addr;
     let (Some(src), Some(dst)) = (actor_at(&src_zpr)?, actor_at(&dst_zpr)?) else {
-        return Ok(VisaRecheck::SkipUnresolvedActor);
+        return Ok(VisaRecheck::Revoke);
     };
 
     let policy = psnap.policy_arc();
@@ -1564,11 +1559,10 @@ impl VisaMgr {
     /// (`visa_bootstrap::bootstrap_visa_authorized`), whatever the route or link state.
     ///
     /// ### returns
-    /// - `SkipUnresolvedActor` = an actor could not be resolved (skip, don't bump)
     /// - `AllowSameRoute` = still allowed on the same route
-    /// - `Revoke` = denied, allowed only in the other role, or allowed but the
-    ///   selected route changed. Denial already folds in an undocked endpoint or
-    ///   missing route.
+    /// - `Revoke` = denied, no actor at one of its addresses, allowed only in the
+    ///   other role, or allowed but the selected route changed. Denial already
+    ///   folds in an undocked endpoint or missing route.
     ///
     /// A still-allowed visa whose newly-selected route differs from the stored
     /// `metadata.path` is treated as a revoke: rather than migrate a single visa
@@ -1581,9 +1575,8 @@ impl VisaMgr {
         metadata: &VisaMetadata,
         psnap: &PolicySnapshot,
     ) -> Result<VisaRecheck, ServiceError> {
-        // A genuinely absent actor is unresolved (skipped); a store read error
-        // is propagated, so a sweep counts it as a failure and keeps the work
-        // for a retry instead of treating the visa as settled (#63 review).
+        // A genuinely absent actor revokes the visa; a store read error is
+        // propagated instead (#63 review).
         let reader = asm.actor_mgr.actor_reader();
         visa_verdict(asm, metadata, psnap, |addr| {
             match reader.get_actor_by_zpr_addr(addr) {
@@ -3021,9 +3014,9 @@ mod tests {
         assert!(mgr.visa_has_node_refs(811).await);
     }
 
-    /// recheck_visa_allowed skips when an actor cannot be resolved.
+    /// recheck_visa_allowed revokes a visa when no actor is at its addresses.
     #[tokio::test]
-    async fn test_recheck_visa_allowed_unresolved_actor_skips() {
+    async fn test_recheck_visa_allowed_without_an_actor_revokes() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let md = db::VisaMetadata::new(
             "fd5a:5052::10".parse().unwrap(),
@@ -3040,7 +3033,7 @@ mod tests {
             .recheck_visa_allowed(&asm, &md, &psnap)
             .await
             .unwrap();
-        assert_eq!(res, VisaRecheck::SkipUnresolvedActor);
+        assert_eq!(res, VisaRecheck::Revoke);
     }
 
     /// recheck_visa_allowed returns Revoke when both actors resolve and dock
