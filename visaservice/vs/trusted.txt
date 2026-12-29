@@ -11,8 +11,15 @@ src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExVisa(V
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExVisaMetadata(VisaMetadata);
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExVisaType(VisaType);
 src/verus_specs.rs: pub assume_specification[ VisaMetadata::new ](
+src/verus_specs.rs: pub uninterp spec fn nanos(span: Duration) -> int;
 src/visa_mgr.rs: #[verifier::external_body] fn address() -> (addr: IpAddr)
 src/visa_mgr.rs: #[verifier::external_body] fn ipv4_address() -> (addr: IpAddr)
 src/visa_mgr.rs: #[verifier::external_body] fn no_keys() -> KeySet {
 src/visa_mgr.rs: #[verifier::external_body] fn packet(number: u8, from: u16, to: u16, flag: CommFlag) -> (request: PacketDesc)
 src/visa_mgr.rs: #[verifier::external_body] fn unsupported_packet(pdesc: &PacketDesc) -> ServiceError {
+src/visareq_worker.rs: #[verifier::external_body] fn at(secs: u32) -> (time: SystemTime)
+src/visareq_worker.rs: #[verifier::external_body] fn holding(key: &str, expires: SystemTime, known_until: Option<SystemTime>) -> (judged: Judged)
+src/visareq_worker.rs: #[verifier::external_body] fn later(time: SystemTime, by: Duration) -> (sum: SystemTime)
+src/visareq_worker.rs: #[verifier::external_body] fn no_such_rule(idx: usize) -> ServiceError {
+src/visareq_worker.rs: #[verifier::external_body] fn role_policy() -> (policy: Policy)
+src/visareq_worker.rs: #[verifier::external_body] fn span(secs: u32) -> (span: Duration)

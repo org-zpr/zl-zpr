@@ -5,10 +5,15 @@
 //! types `libeval` uses too (packets, hits, addresses, times) are in its own spec module.
 use crate::db::VisaMetadata;
 use crate::error::ServiceError;
+use crate::visareq_worker::Judged;
+use libeval::attribute::{Attribute, key};
+use libeval::compolicy::CPolicy;
 use libeval::eval_result::{Direction, Hit};
-use libeval::verus_specs::{dest_port, protocol, source_port};
+use libeval::verus_specs::{
+    attr_expires, attrs, authentication_keys, cond_keys, dest_port, instant, protocol, source_port,
+};
 use std::net::IpAddr;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use vstd::prelude::*;
 use zpr::vsapi_types::{
     CommFlag, Constraints, DockPep, DockPepType, EndpointT, FwdPep, IcmpPep, KeySet, PacketDesc,
@@ -134,6 +139,43 @@ pub open spec fn pep_grants(pep: DockPepType, request: PacketDesc, dir: Directio
             && message.icmp_type as int == source_port(request) as int
             && message.icmp_code as int == dest_port(request) as int,
     }
+}
+
+// ---- How long a visa lives ----
+
+/// A span of time as a number of nanoseconds, on the scale of `instant`.
+pub uninterp spec fn nanos(span: Duration) -> int;
+
+/// The attributes of the providing actor that a grant by `rule` rests on: those its conditions name, and its services.
+pub open spec fn service_limit_keys(rule: CPolicy) -> Seq<Seq<char>> {
+    cond_keys(rule.service_conds@).push(key::SERVICES@)
+}
+
+/// One of the attributes named in `keys` that the actor holds expires at `time`.
+pub open spec fn expires_at(actor: Map<Seq<char>, Attribute>, keys: Seq<Seq<char>>, time: int) -> bool {
+    exists|i: int| 0 <= i < keys.len() && actor.contains_key(#[trigger] keys[i]) && attr_expires(actor[keys[i]]) == time
+}
+
+/// `time` limits a visa that `rule` grants, to last until `latest` at most, for a packet from `src` to `dst`, matched in direction `dir`.
+pub open spec fn is_limit(time: int, latest: int, src: Judged, dst: Judged, rule: CPolicy, dir: Direction) -> bool {
+    let (client, server) = if dir is Forward { (src, dst) } else { (dst, src) };
+    // The longest lifetime there is.
+    ||| time == latest
+    // An attribute the rule asks of the client, or of the server, or the server's list of services.
+    ||| expires_at(attrs(client.actor), cond_keys(rule.client_conds@), time)
+    ||| expires_at(attrs(server.actor), service_limit_keys(rule), time)
+    // What either actor is authenticated by.
+    ||| expires_at(attrs(src.actor), authentication_keys(src.actor), time)
+    ||| expires_at(attrs(dst.actor), authentication_keys(dst.actor), time)
+    // The end of what is known about either actor's attributes.
+    ||| (src.known_until matches Some(until) && time == instant(until))
+    ||| (dst.known_until matches Some(until) && time == instant(until))
+}
+
+/// `expiry` is one of the times that limit the visa, and none of them is sooner.
+pub open spec fn is_soonest_limit(expiry: int, latest: int, src: Judged, dst: Judged, rule: CPolicy, dir: Direction) -> bool {
+    &&& is_limit(expiry, latest, src, dst, rule, dir)
+    &&& forall|time: int| #[trigger] is_limit(time, latest, src, dst, rule, dir) ==> expiry <= time
 }
 
 } // verus!

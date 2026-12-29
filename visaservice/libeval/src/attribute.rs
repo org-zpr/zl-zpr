@@ -46,12 +46,16 @@ pub mod key {
     pub const CN: &'static str = "device.zpr.adapter.cn";
     }
 
+    vstd::prelude::verus! {
     /// Authority attribute for the device (node/adapter) identity namespace.
     /// Value names the authentication method/issuer, e.g. [AUTHORITY_METHOD_BOOTSTRAP].
-    pub const DEVICE_AUTHORITY: &str = "device.zpr.authority";
+    pub const DEVICE_AUTHORITY: &'static str = "device.zpr.authority";
+    }
 
+    vstd::prelude::verus! {
     /// Authority attribute for the user identity namespace (e.g. an OIDC issuer).
-    pub const USER_AUTHORITY: &str = "user.zpr.authority";
+    pub const USER_AUTHORITY: &'static str = "user.zpr.authority";
+    }
 
     /// Value of [DEVICE_AUTHORITY] set by the VS's built-in RSA bootstrap-key
     /// authentication path.

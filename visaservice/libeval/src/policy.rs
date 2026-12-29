@@ -337,32 +337,6 @@ impl Policy {
         self.com_policies.get(idx).map(|com| com.zpl.as_str())
     }
 
-    /// Get the attribute keys for the `client` and `service` conditions of the
-    /// communication policy at index `idx`.
-    ///
-    /// Returns tuple of (CLIENT_KEYS, SERVICE_KEYS). Both are None when there is no
-    /// communication policy at `idx`; an empty vec means that side has no conditions.
-    ///
-    /// It is up to caller to make sure the ComPolicy index passed here is valid for
-    /// this policy.
-    pub fn get_condition_keys_for_com_policy(
-        &self,
-        idx: usize,
-    ) -> (Option<Vec<String>>, Option<Vec<String>>) {
-        /// The key of every condition in `conds`.
-        fn keys(conds: &[AttrExp]) -> Vec<String> {
-            conds.iter().map(|cond| cond.key.clone()).collect()
-        }
-
-        match self.com_policies.get(idx) {
-            Some(com) => (
-                Some(keys(&com.client_conds)),
-                Some(keys(&com.service_conds)),
-            ),
-            None => (None, None),
-        }
-    }
-
     /// Pass the node ZPR address to get the list of peers (if any).
     pub fn get_peers_for_node(&self, node_zpr_addr: &IpAddr) -> Option<&[Peer]> {
         self.peer_table
@@ -442,6 +416,25 @@ impl Policy {
 
 verus! {
 
+/// The key of every condition in `conds`, in order.
+fn condition_keys(conds: &[AttrExp]) -> (keys: Vec<String>)
+    ensures texts(keys@) == cond_keys(conds@),
+{
+    let mut keys: Vec<String> = Vec::new();
+    for i in 0..conds.len()
+        invariant texts(keys@) =~= cond_keys(conds@).take(i as int),
+    {
+        let ghost before = texts(keys@);
+        keys.push(conds[i].key.clone());
+        proof {
+            assert(texts(keys@) =~= before.push(conds@[i as int].key@));
+            assert(cond_keys(conds@).take(i + 1) =~= cond_keys(conds@).take(i as int).push(conds@[i as int].key@));
+        }
+    }
+    proof { assert(cond_keys(conds@).take(conds@.len() as int) =~= cond_keys(conds@)); }
+    keys
+}
+
 impl Policy {
     /// The join policies, in policy order.
     // TRUSTED: returns the `join_policies` field.
@@ -450,6 +443,36 @@ impl Policy {
         ensures joins@ == policy_joins(*self),
     {
         &self.join_policies
+    }
+
+    /// Get the attribute keys for the `client` and `service` conditions of the
+    /// communication policy at index `idx`.
+    ///
+    /// Returns tuple of (CLIENT_KEYS, SERVICE_KEYS). Both are None when there is no
+    /// communication policy at `idx`; an empty vec means that side has no conditions.
+    ///
+    /// It is up to caller to make sure the ComPolicy index passed here is valid for
+    /// this policy.
+    pub fn get_condition_keys_for_com_policy(
+        &self,
+        idx: usize,
+    ) -> (keys: (Option<Vec<String>>, Option<Vec<String>>))
+        ensures
+            idx < policy_rules(*self).len() ==> {
+                &&& keys.0 matches Some(client) && texts(client@) == cond_keys(policy_rules(*self)[idx as int].client_conds@)
+                &&& keys.1 matches Some(service) && texts(service@) == cond_keys(policy_rules(*self)[idx as int].service_conds@)
+            },
+            idx >= policy_rules(*self).len() ==> keys.0 is None && keys.1 is None,
+    {
+        let rules = self.com_policies();
+        if idx < rules.len() {
+            (
+                Some(condition_keys(&rules[idx].client_conds)),
+                Some(condition_keys(&rules[idx].service_conds)),
+            )
+        } else {
+            (None, None)
+        }
     }
 
     /// Return all join policies that match the given attributes at time `now`, in policy order.
@@ -1811,4 +1834,72 @@ mod test {
             Ok(_) => panic!("a malformed transitNodes entry must fail the load"),
         }
     }
+}
+
+/// Concrete answers of [Policy::get_condition_keys_for_com_policy]. The verifier derives each one from the contract
+/// alone, and `cargo test` checks the real code gives it.
+#[cfg(test)]
+mod condition_key_spots {
+    use super::*;
+    use vstd::pervasive::runtime_assert;
+
+    verus! {
+
+    // TRUSTED: test fixture; a policy with one rule, which asks the client for `role` and the server for `site`.
+    #[verifier::external_body]
+    fn one_rule() -> (policy: Policy)
+        ensures
+            policy_rules(policy).len() == 1,
+            cond_keys(policy_rules(policy)[0].client_conds@) == seq!["role"@],
+            cond_keys(policy_rules(policy)[0].service_conds@) == seq!["site"@],
+    {
+        let mut msg = capnp::message::Builder::new_default();
+        let mut rule = msg
+            .init_root::<policy_capnp::policy::Builder>()
+            .init_com_policies(1)
+            .get(0);
+        rule.reborrow().init_client_conds(1).get(0).set_key("role");
+        rule.init_service_conds(1).get(0).set_key("site");
+        let bytes = Bytes::from(capnp::serialize::write_message_to_words(&msg));
+        Policy::new_from_policy_bytes(bytes).unwrap()
+    }
+
+    /// The only key in `keys`, which is `expected`.
+    fn only_key(keys: Option<Vec<String>>, Ghost(expected): Ghost<Seq<char>>) -> (key: String)
+        requires keys is Some, texts(keys->0@) == seq![expected],
+        ensures key@ == expected,
+    {
+        let keys = keys.unwrap();
+        proof {
+            assert(texts(keys@).len() == 1);
+            assert(texts(keys@)[0] == expected);
+        }
+        keys[0].clone()
+    }
+
+    /// pdd_spot: the client's keys come first and the server's second.
+    #[test]
+    fn spot_condition_keys_by_side() {
+        let (client, server) = one_rule().get_condition_keys_for_com_policy(0);
+        runtime_assert(only_key(client, Ghost("role"@)).as_str() == "role");
+        runtime_assert(only_key(server, Ghost("site"@)).as_str() == "site");
+    }
+
+    /// pdd_spot: an index past the last rule gives no keys, not an empty list.
+    #[test]
+    fn spot_no_rule_no_condition_keys() {
+        let (client, server) = one_rule().get_condition_keys_for_com_policy(1);
+        runtime_assert(client.is_none() && server.is_none());
+    }
+
+    /// pdd_refute: the client's keys are not the server's.
+    #[cfg(pdd_refute = "condition_keys_swapped")]
+    #[test]
+    fn refute_condition_keys_swapped() {
+        let (client, _) = one_rule().get_condition_keys_for_com_policy(0);
+        let key = only_key(client, Ghost("role"@));
+        runtime_assert(key.as_str() == "site"); // must fail: condition_keys_swapped
+    }
+
+    } // verus!
 }

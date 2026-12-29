@@ -15,6 +15,7 @@ use crate::eval_route::RouteResidualEvaluator;
 use crate::joinpolicy::JPolicy;
 use crate::policy::Policy;
 use crate::route::{Route, RoutePredicate};
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
@@ -194,8 +195,32 @@ pub open spec fn opening(request: PacketDesc) -> bool {
     request.opening
 }
 
-/// A time as a number that grows as time passes.
+/// A time as a number of nanoseconds, which grows as time passes.
 pub uninterp spec fn instant(time: SystemTime) -> int;
+
+/// The attributes that say how long an actor is authenticated: the device's authority, the user's, and its identity.
+pub open spec fn authentication_keys(actor: Actor) -> Seq<Seq<char>> {
+    seq![key::DEVICE_AUTHORITY@, key::USER_AUTHORITY@] + identity_keys(actor)
+}
+
+/// The attribute keys that conditions name, in order.
+pub open spec fn cond_keys(conds: Seq<AttrExp>) -> Seq<Seq<char>> {
+    conds.map_values(|cond: AttrExp| cond.key@)
+}
+
+/// `soonest` is the soonest expiry among the attributes named in `keys` that the actor holds, with the key of one that
+/// expires then. It is None exactly if the actor holds none of them.
+pub open spec fn is_soonest(actor: Map<Seq<char>, Attribute>, keys: Seq<Seq<char>>, soonest: Option<(SystemTime, String)>) -> bool {
+    match soonest {
+        Some((expiry, gate)) => {
+            &&& keys.contains(gate@) && actor.contains_key(gate@)
+            &&& instant(expiry) == attr_expires(actor[gate@])
+            &&& forall|i: int| 0 <= i < keys.len() && actor.contains_key(#[trigger] keys[i])
+                ==> instant(expiry) <= attr_expires(actor[keys[i]])
+        },
+        None => forall|i: int| 0 <= i < keys.len() ==> !actor.contains_key(#[trigger] keys[i]),
+    }
+}
 
 /// The system clock can read `now` while the program runs. Nothing says when: a proof can't tell a fresh reading from an
 /// old one kept in a variable. That each decision reads the clock itself is checked by reading the code.
@@ -297,6 +322,18 @@ pub assume_specification<'a>[ Actor::get_attribute ](actor: &'a Actor, key: &str
 // TRUSTED: returns the `value` field.
 pub assume_specification[ Attribute::get_value ](attr: &Attribute) -> (values: &[String])
     ensures values@ == attr_values(*attr);
+
+// TRUSTED: returns the `expires_at` field.
+pub assume_specification[ Attribute::get_expires ](attr: &Attribute) -> (expiry: SystemTime)
+    ensures instant(expiry) == attr_expires(*attr);
+
+// TRUSTED: the standard library's order of times: earlier is less.
+pub assume_specification[ <SystemTime as PartialOrd>::partial_cmp ](a: &SystemTime, b: &SystemTime) -> (order: Option<Ordering>)
+    ensures order == Some(
+        if instant(*a) < instant(*b) { Ordering::Less }
+        else if instant(*a) == instant(*b) { Ordering::Equal }
+        else { Ordering::Greater }
+    );
 
 // TRUSTED: compares the `expires_at` field with `now`; test_is_expired_at_contract in attribute.rs checks the boundary.
 pub assume_specification[ Attribute::is_expired_at ](attr: &Attribute, now: SystemTime) -> (expired: bool)

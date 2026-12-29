@@ -28,13 +28,14 @@ use futures::future::{FutureExt, join_all};
 
 use libeval::actor::Actor;
 use libeval::attribute::{Attribute, ROLE_ADAPTER, key};
-use libeval::eval_result::Hit;
+use libeval::eval_result::{Direction, Hit};
 use libeval::policy::Policy;
 use libeval::route::Route;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, info, warn};
+use vstd::prelude::*;
 use zpr::vsapi_types::{DenyCode, PacketDesc, Visa};
 
 use crate::assembly::Assembly;
@@ -44,11 +45,15 @@ use crate::error::ServiceError;
 use crate::journal::mark::Reading;
 use crate::logging::targets::VREQ;
 use crate::packet::describe_five_tuple;
+#[cfg(verus_only)]
+use crate::verus_specs::*;
 use crate::visa_mgr::VisaWithMetadata;
 use crate::visa_policy::{
     PolicyOutcome, evaluate_against_policy, resolve_docking_node, route_for_allow,
 };
 use crate::{config, net_mgr};
+#[cfg(verus_only)]
+use libeval::verus_specs::*;
 
 pub enum VisaDecision {
     Allow(Visa, Route),
@@ -269,15 +274,19 @@ async fn process_visa_request_job(asm: Arc<Assembly>, job: VisaRequestJob) {
     job.complete(vrr);
 }
 
+verus! {
+
 /// An actor as a decision judges it ([judged_for_visa]).
-pub(crate) struct Judged {
+pub struct Judged {
     /// The actor, its credential-borne claims that are not fresh marked
     /// expired.
-    pub(crate) actor: Actor,
+    pub actor: Actor,
     /// Until when its freshness, as the same read found it, bounds a visa
     /// granted on it: past it the actor is unknown. `None` if nothing does.
-    pub(crate) known_until: Option<SystemTime>,
+    pub known_until: Option<SystemTime>,
 }
+
+} // verus!
 
 /// `actor` as a decision judges it: the one function that judges an actor's
 /// attributes, for a visa request and for a change deadline's recheck.
@@ -561,18 +570,17 @@ async fn visa_from_allow(
 
     let allowed_route: Route = route_for_allow(hits, default_route)?;
 
-    let (mut expiration, mut gate) = compute_expiration(&src.actor, &dst.actor, policy, &hits[0])?;
-    // Nor does a visa outlive what its actors' attributes are known for, as
-    // the decision read it: past its validity an actor is unknown, whatever
-    // its visa keys on.
-    for (end, judged) in [("source", src), ("destination", dst)] {
-        if let Some(valid_until) = judged.known_until
-            && valid_until < expiration
-        {
-            expiration = valid_until;
-            gate = format!("{end}_actor_attribute_validity");
-        }
-    }
+    let (expiration, gate) = compute_expiration(
+        src,
+        dst,
+        policy,
+        &hits[0],
+        SystemTime::now(),
+        config::MAX_VISA_LIFETIME,
+    )?;
+    debug!(target: VREQ,
+        "visa request computed expiration {expiration:?} (gate: {gate})"
+    );
 
     // Too little time left to be usable. Deny rather than issue a visa that cannot be
     // installed before it lapses -- and that the store would silently discard.
@@ -622,14 +630,60 @@ async fn visa_from_allow(
     Ok(VisaDecision::Allow(visa, allowed_route))
 }
 
-/// Compute a visa expiration value, and name what set it (the "gate": a condition
-/// attribute key, `source_actor_auth`, `destination_actor_auth` or `max_visa_lifetime`).
-/// The expiration is set to the soonest of:
+verus! {
+
+/// The time `by` after `time`.
+// TRUSTED: the standard library's addition; test_later_contract in this file checks it. It panics if the sum is out of
+// range, which takes a `by` of billions of years: a lifetime read from outside needs a bound where it is read.
+#[verifier::external_body]
+fn later(time: SystemTime, by: Duration) -> (sum: SystemTime)
+    ensures instant(sum) == instant(time) + nanos(by),
+{
+    time + by
+}
+
+// TRUSTED: builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn no_such_rule(idx: usize) -> ServiceError {
+    ServiceError::Internal(format!("no communication policy at index {idx} for allow hit"))
+}
+
+/// The sooner of `limit` and `other`, each a time and the name of what sets it; `limit` if they are equal.
+fn sooner(limit: (SystemTime, String), other: Option<(SystemTime, String)>) -> (soonest: (SystemTime, String))
+    ensures
+        soonest == limit || other == Some(soonest),
+        instant(soonest.0) <= instant(limit.0),
+        other matches Some(o) ==> instant(soonest.0) <= instant(o.0),
+{
+    match other {
+        Some(other) if other.0 < limit.0 => other,
+        _ => limit,
+    }
+}
+
+/// The time in `limit`, if any, under the name `gate`.
+fn named(limit: Option<SystemTime>, gate: &str) -> (named: Option<(SystemTime, String)>)
+    ensures
+        named is Some == limit is Some,
+        named matches Some(n) ==> limit == Some(n.0),
+{
+    match limit {
+        Some(time) => Some((time, gate.to_string())),
+        None => None,
+    }
+}
+
+/// Compute the expiration of a visa granted at `now`, and name what set it (the "gate": a condition
+/// attribute key, `source_actor_auth`, `destination_actor_auth`,
+/// `source_actor_attribute_validity`, `destination_actor_attribute_validity` or
+/// `max_visa_lifetime`). The expiration is set to the soonest of:
 /// - source actor authentication expiration.
 /// - dest actor authentication expiration.
 /// - soonest attribute expiration used in the policy conditions for the hit.
 /// - the [key::SERVICES] attribute on the providing actor, which selected the policy.
-/// - the maximum visa lifetime [config::MAX_VISA_LIFETIME].
+/// - until when each actor's attributes are known ([Judged::known_until]): past it an
+///   actor is unknown, whatever its visa keys on.
+/// - the maximum visa lifetime, `max_lifetime` after `now`.
 ///
 /// Note/(TODO?) that [key::SERVICES] holds every service id in a single attribute, so there is one
 /// expiration for the whole set: a provider whose service ids come from sources with
@@ -643,75 +697,53 @@ async fn visa_from_allow(
 ///   An allow hit always does, so this means policy state is inconsistent. We refuse to
 ///   guess an expiration rather than silently issue a visa with no attribute constraint.
 fn compute_expiration(
-    src_actor: &Actor,
-    dst_actor: &Actor,
+    src: &Judged,
+    dst: &Judged,
     policy: &Policy,
     hit: &Hit,
-) -> Result<(SystemTime, String), ServiceError> {
+    now: SystemTime,
+    max_lifetime: Duration,
+) -> (result: Result<(SystemTime, String), ServiceError>)
+    ensures
+        // There is an expiration exactly if the hit names a rule of the policy.
+        result is Ok == (hit.match_idx < policy_rules(*policy).len()),
+        // It is the soonest of the times that limit the visa.
+        result matches Ok((expiration, _)) ==> is_soonest_limit(
+            instant(expiration), instant(now) + nanos(max_lifetime), *src, *dst,
+            policy_rules(*policy)[hit.match_idx as int], hit.direction,
+        ),
+{
     // Both sides come back Some for a valid index -- an empty vec means that side has no
-    // conditions -- so a None here is only ever a failed lookup or an undecodable list.
-    let (Some(client_keys), Some(service_keys)) =
+    // conditions -- so a None here is only ever a failed lookup.
+    let (Some(client_keys), Some(mut service_keys)) =
         policy.get_condition_keys_for_com_policy(hit.match_idx)
     else {
-        return Err(ServiceError::Internal(format!(
-            "no communication policy at index {} for allow hit",
-            hit.match_idx
-        )));
+        return Err(no_such_rule(hit.match_idx));
     };
+    let ghost rule = policy_rules(*policy)[hit.match_idx as int];
 
-    let (client_actor, service_actor) = if hit.direction == libeval::eval_result::Direction::Forward
-    {
-        (src_actor, dst_actor)
-    } else {
-        (dst_actor, src_actor)
+    let (client, server) = match hit.direction {
+        Direction::Forward => (src, dst),
+        Direction::Reverse => (dst, src),
     };
 
     // zpr.services on the providing actor is what selected this policy -- eval only matches
     // when the service side satisfies provides(service_id) -- so it bounds the visa as much
     // as any condition attribute does.
-    let mut service_keys = service_keys;
     service_keys.push(key::SERVICES.to_string());
+    proof { assert(texts(service_keys@) =~= service_limit_keys(rule)); }
 
-    // Sampled once so the clamp below compares and assigns against the same instant.
-    let now = SystemTime::now();
-    let mut soonest_expiration = now + libeval::attribute::NEVER_EXPIRES;
-    let mut expiration_gate = String::from("(none)");
-
-    for (keys, actor) in [(&client_keys, client_actor), (&service_keys, service_actor)] {
-        for key in keys {
-            if let Some(attr) = actor.get_attribute(key) {
-                if attr.get_expires() < soonest_expiration {
-                    soonest_expiration = attr.get_expires();
-                    expiration_gate = key.clone();
-                }
-            }
-        }
-    }
-
-    if let Some(exp) = src_actor.get_authentication_expiration() {
-        if exp < soonest_expiration {
-            soonest_expiration = exp;
-            expiration_gate = String::from("source_actor_auth");
-        }
-    }
-    if let Some(exp) = dst_actor.get_authentication_expiration() {
-        if exp < soonest_expiration {
-            soonest_expiration = exp;
-            expiration_gate = String::from("destination_actor_auth");
-        }
-    }
-
-    if soonest_expiration > now + config::MAX_VISA_LIFETIME {
-        soonest_expiration = now + config::MAX_VISA_LIFETIME;
-        expiration_gate = String::from("max_visa_lifetime");
-    }
-
-    debug!(target: VREQ,
-        "visa request computed expiration {:?} (gate: {})",
-        soonest_expiration, expiration_gate
-    );
-    Ok((soonest_expiration, expiration_gate))
+    let limit = (later(now, max_lifetime), "max_visa_lifetime".to_string());
+    let limit = sooner(limit, client.actor.soonest_expiration(&client_keys));
+    let limit = sooner(limit, server.actor.soonest_expiration(&service_keys));
+    let limit = sooner(limit, named(src.actor.get_authentication_expiration(), "source_actor_auth"));
+    let limit = sooner(limit, named(dst.actor.get_authentication_expiration(), "destination_actor_auth"));
+    let limit = sooner(limit, named(src.known_until, "source_actor_attribute_validity"));
+    let limit = sooner(limit, named(dst.known_until, "destination_actor_attribute_validity"));
+    Ok(limit)
 }
+
+} // verus!
 
 /// Pushes actualized copies of a visa to all non-requesting nodes on the path.
 /// Runs all pushes concurrently. Intended to be called as a background task after the
@@ -1373,6 +1405,37 @@ mod tests {
         );
     }
 
+    /// [compute_expiration] now, for actors whose attributes are known without a bound.
+    fn expiration_for(
+        src: &Actor,
+        dst: &Actor,
+        policy: &Policy,
+        hit: &Hit,
+    ) -> Result<(SystemTime, String), ServiceError> {
+        let (src, dst) = (unbounded(src.clone()), unbounded(dst.clone()));
+        compute_expiration(
+            &src,
+            &dst,
+            policy,
+            hit,
+            SystemTime::now(),
+            config::MAX_VISA_LIFETIME,
+        )
+    }
+
+    /// What the proofs assume of [later]: it adds exactly the time given, to the nanosecond.
+    #[test]
+    fn test_later_contract() {
+        let time = SystemTime::UNIX_EPOCH + Duration::from_nanos(7);
+        for by in [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            config::MAX_VISA_LIFETIME,
+        ] {
+            assert_eq!(later(time, by).duration_since(time).unwrap(), by);
+        }
+    }
+
     /// `actor` judged with no freshness bound, as an actor no queryable
     /// service is declared for is.
     fn unbounded(actor: Actor) -> Judged {
@@ -1420,7 +1483,7 @@ mod tests {
         let hit = Hit::new_no_signal(0, Direction::Forward);
 
         let expected = src.get_attribute("user.role").unwrap().get_expires();
-        let (exp, gate) = compute_expiration(&src, &dst, &policy, &hit).unwrap();
+        let (exp, gate) = expiration_for(&src, &dst, &policy, &hit).unwrap();
         assert_eq!(exp, expected);
         assert_eq!(gate, "user.role");
     }
@@ -1433,14 +1496,14 @@ mod tests {
         let src = make_actor(&[("user.role", "admin")], Duration::from_secs(600));
         let dst = make_actor(&[("user.role", "admin")], Duration::from_secs(1200));
 
-        let fwd = compute_expiration(
+        let fwd = expiration_for(
             &src,
             &dst,
             &policy,
             &Hit::new_no_signal(0, Direction::Forward),
         )
         .unwrap();
-        let rev = compute_expiration(
+        let rev = expiration_for(
             &src,
             &dst,
             &policy,
@@ -1475,7 +1538,7 @@ mod tests {
         let expected = provider.get_attribute(key::SERVICES).unwrap().get_expires();
 
         // Forward: the dest provides the service.
-        let fwd = compute_expiration(
+        let fwd = expiration_for(
             &client,
             &provider,
             &policy,
@@ -1485,7 +1548,7 @@ mod tests {
         assert_eq!(fwd, (expected, key::SERVICES.to_string()));
 
         // Reverse: the source provides the service.
-        let rev = compute_expiration(
+        let rev = expiration_for(
             &provider,
             &client,
             &policy,
@@ -1505,7 +1568,7 @@ mod tests {
         let hit = Hit::new_no_signal(0, Direction::Forward);
 
         let before = SystemTime::now();
-        let (exp, gate) = compute_expiration(&src, &dst, &policy, &hit).unwrap();
+        let (exp, gate) = expiration_for(&src, &dst, &policy, &hit).unwrap();
         assert_eq!(gate, "max_visa_lifetime");
         assert!(exp >= before + config::MAX_VISA_LIFETIME);
         assert!(exp <= SystemTime::now() + config::MAX_VISA_LIFETIME);
@@ -1522,14 +1585,14 @@ mod tests {
         // Index 9 is past the single com policy in the test policy.
         let hit = Hit::new_no_signal(9, Direction::Forward);
         assert!(matches!(
-            compute_expiration(&src, &dst, &policy, &hit),
+            expiration_for(&src, &dst, &policy, &hit),
             Err(ServiceError::Internal(_))
         ));
 
         // Same for a policy with no com policies at all.
         let hit = Hit::new_no_signal(0, Direction::Forward);
         assert!(matches!(
-            compute_expiration(&src, &dst, &Policy::new_empty(), &hit),
+            expiration_for(&src, &dst, &Policy::new_empty(), &hit),
             Err(ServiceError::Internal(_))
         ));
     }
@@ -2430,4 +2493,278 @@ mod tests {
             "the actor still holds the attribute"
         );
     }
+}
+
+/// Concrete answers of [compute_expiration]. The verifier derives each one from the contract alone, and `cargo test`
+/// checks the real code gives it.
+#[cfg(test)]
+mod expiry_spots {
+    use super::*;
+    use vstd::pervasive::runtime_assert;
+
+    verus! {
+
+    // TRUSTED: test fixture; `secs` seconds after the epoch.
+    #[verifier::external_body]
+    fn at(secs: u32) -> (time: SystemTime)
+        ensures instant(time) == secs * 1_000_000_000,
+    {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs.into())
+    }
+
+    // TRUSTED: test fixture; a span of `secs` seconds.
+    #[verifier::external_body]
+    fn span(secs: u32) -> (span: Duration)
+        ensures nanos(span) == secs * 1_000_000_000,
+    {
+        Duration::from_secs(secs.into())
+    }
+
+    // TRUSTED: test fixture; an actor that holds just the attribute `key`, until `expires`, and has no identity.
+    #[verifier::external_body]
+    fn holding(key: &str, expires: SystemTime, known_until: Option<SystemTime>) -> (judged: Judged)
+        ensures
+            attrs(judged.actor).dom() == set![key@],
+            attr_expires(attrs(judged.actor)[key@]) == instant(expires),
+            identity_keys(judged.actor).len() == 0,
+            judged.known_until == known_until,
+    {
+        let mut actor = Actor::new();
+        actor.add_attribute(Attribute::builder(key).expires(expires).value("x")).unwrap();
+        Judged { actor, known_until }
+    }
+
+    // TRUSTED: test fixture; a policy with one rule, which asks the client for the attribute `role`.
+    #[verifier::external_body]
+    fn role_policy() -> (policy: Policy)
+        ensures
+            policy_rules(policy).len() == 1,
+            cond_keys(policy_rules(policy)[0].client_conds@) == seq!["role"@],
+            policy_rules(policy)[0].service_conds@.len() == 0,
+    {
+        crate::test_helpers::make_policy_with_com_conditions(&["role"], &[])
+    }
+
+    /// True if `a` and `b` are the same time.
+    fn same(a: SystemTime, b: SystemTime) -> (same: bool)
+        ensures same == (instant(a) == instant(b)),
+    {
+        !(a < b) && !(b < a)
+    }
+
+    /// The actor holds the attribute `key`, which expires at `time`.
+    spec fn ends_at(judged: Judged, key: Seq<char>, time: int) -> bool {
+        attrs(judged.actor).contains_key(key) && attr_expires(attrs(judged.actor)[key]) == time
+    }
+
+    /// [is_limit], for a visa that may last until second 3000, for the rule of [role_policy] and actors without identity attributes, key by key.
+    spec fn is_example_limit(time: int, src: Judged, dst: Judged, dir: Direction) -> bool {
+        let (client, server) = if dir is Forward { (src, dst) } else { (dst, src) };
+        ||| time == 3000 * 1_000_000_000
+        ||| ends_at(client, "role"@, time)
+        ||| ends_at(server, key::SERVICES@, time)
+        ||| ends_at(src, key::DEVICE_AUTHORITY@, time) || ends_at(src, key::USER_AUTHORITY@, time)
+        ||| ends_at(dst, key::DEVICE_AUTHORITY@, time) || ends_at(dst, key::USER_AUTHORITY@, time)
+        ||| (src.known_until matches Some(until) && time == instant(until))
+        ||| (dst.known_until matches Some(until) && time == instant(until))
+    }
+
+    /// Listing the keys one by one changes nothing.
+    proof fn lemma_example_limit(time: int, src: Judged, dst: Judged, rule: libeval::compolicy::CPolicy, dir: Direction)
+        requires
+            cond_keys(rule.client_conds@) == seq!["role"@],
+            rule.service_conds@.len() == 0,
+            identity_keys(src.actor).len() == 0,
+            identity_keys(dst.actor).len() == 0,
+        ensures is_limit(time, 3_000_000_000_000, src, dst, rule, dir) == is_example_limit(time, src, dst, dir),
+    {
+        assert(service_limit_keys(rule) =~= seq![key::SERVICES@]);
+        let authorities = seq![key::DEVICE_AUTHORITY@, key::USER_AUTHORITY@];
+        assert(authentication_keys(src.actor) =~= authorities);
+        assert(authentication_keys(dst.actor) =~= authorities);
+        assert(authorities[0] == key::DEVICE_AUTHORITY@ && authorities[1] == key::USER_AUTHORITY@);
+        assert(seq!["role"@][0] == "role"@);
+        assert(seq![key::SERVICES@][0] == key::SERVICES@);
+    }
+
+    /// When a visa granted at second 1000 for at most 2000 seconds, on the one rule of [role_policy], expires.
+    fn expiry(src: &Judged, dst: &Judged, direction: Direction) -> (expiry: SystemTime)
+        requires identity_keys(src.actor).len() == 0, identity_keys(dst.actor).len() == 0,
+        ensures
+            is_example_limit(instant(expiry), *src, *dst, direction),
+            forall|time: int| #[trigger] is_example_limit(time, *src, *dst, direction) ==> instant(expiry) <= time,
+    {
+        let hit = Hit { match_idx: 0, direction, signal: None, route_predicate: None, route: None };
+        let policy = role_policy();
+        match compute_expiration(src, dst, &policy, &hit, at(1000), span(2000)) {
+            Ok((expiry, _)) => {
+                proof {
+                    let rule = policy_rules(policy)[0];
+                    assert forall|time: int| #[trigger] is_example_limit(time, *src, *dst, direction)
+                        == is_limit(time, 3_000_000_000_000, *src, *dst, rule, direction) by {
+                        lemma_example_limit(time, *src, *dst, rule, direction);
+                    }
+                }
+                expiry
+            },
+            Err(_) => {
+                runtime_assert(false);
+                at(0)
+            },
+        }
+    }
+
+    /// The end of a visa that nothing limits but its longest lifetime.
+    const LONGEST: u32 = 3000;
+
+    /// The keys the examples use are all different.
+    proof fn lemma_keys_differ()
+        ensures
+            "role"@ != key::SERVICES@, "role"@ != key::DEVICE_AUTHORITY@, "role"@ != key::USER_AUTHORITY@,
+            "other"@ != "role"@, "other"@ != key::SERVICES@, "other"@ != key::DEVICE_AUTHORITY@,
+            "other"@ != key::USER_AUTHORITY@, key::SERVICES@ != key::DEVICE_AUTHORITY@,
+            key::SERVICES@ != key::USER_AUTHORITY@, key::SERVICES@ != "role"@,
+            key::DEVICE_AUTHORITY@ != "role"@, key::DEVICE_AUTHORITY@ != key::SERVICES@,
+            key::DEVICE_AUTHORITY@ != key::USER_AUTHORITY@,
+    {
+        reveal_strlit("role");
+        reveal_strlit("other");
+        reveal_strlit("zpr.services");
+        reveal_strlit("device.zpr.authority");
+        reveal_strlit("user.zpr.authority");
+    }
+
+    /// pdd_spot: a visa ends with the attribute its rule asks of the client.
+    #[test]
+    fn spot_ends_with_client_attribute() {
+        proof { lemma_keys_differ(); }
+        let src = holding("role", at(1500), None);
+        let dst = holding("other", at(1200), None);
+        let ends = expiry(&src, &dst, Direction::Forward);
+        proof { assert(is_example_limit(1500 * 1_000_000_000int, src, dst, Direction::Forward)); }
+        runtime_assert(same(ends, at(1500)));
+    }
+
+    /// pdd_refute: a visa does not outlive the attribute its rule asks of the client.
+    #[cfg(pdd_refute = "outlives_client_attribute")]
+    #[test]
+    fn refute_outlives_client_attribute() {
+        proof { lemma_keys_differ(); }
+        let src = holding("role", at(1500), None);
+        let dst = holding("other", at(1200), None);
+        let ends = expiry(&src, &dst, Direction::Forward);
+        runtime_assert(same(ends, at(LONGEST))); // must fail: outlives_client_attribute
+    }
+
+    /// pdd_spot: for a reply the client is the destination: a visa ends with the destination's attribute.
+    #[test]
+    fn spot_reply_ends_with_client_attribute() {
+        proof { lemma_keys_differ(); }
+        let src = holding("role", at(1200), None);
+        let dst = holding("role", at(1500), None);
+        let ends = expiry(&src, &dst, Direction::Reverse);
+        proof { assert(is_example_limit(1500 * 1_000_000_000int, src, dst, Direction::Reverse)); }
+        runtime_assert(same(ends, at(1500)));
+    }
+
+    /// pdd_refute: a reply's visa does not take the sender for the client.
+    #[cfg(pdd_refute = "reply_reads_the_sender")]
+    #[test]
+    fn refute_reply_reads_the_sender() {
+        proof { lemma_keys_differ(); }
+        let src = holding("role", at(1200), None);
+        let dst = holding("role", at(1500), None);
+        let ends = expiry(&src, &dst, Direction::Reverse);
+        runtime_assert(same(ends, at(1200))); // must fail: reply_reads_the_sender
+    }
+
+    /// pdd_spot: a visa ends with the server's list of services.
+    #[test]
+    fn spot_ends_with_services() {
+        proof { lemma_keys_differ(); }
+        let src = holding("other", at(1200), None);
+        let dst = holding(key::SERVICES, at(1500), None);
+        let ends = expiry(&src, &dst, Direction::Forward);
+        proof { assert(is_example_limit(1500 * 1_000_000_000int, src, dst, Direction::Forward)); }
+        runtime_assert(same(ends, at(1500)));
+    }
+
+    /// pdd_spot: a visa ends with the authentication of the source's device.
+    #[test]
+    fn spot_ends_with_device_authority() {
+        proof { lemma_keys_differ(); }
+        let src = holding(key::DEVICE_AUTHORITY, at(1500), None);
+        let dst = holding("other", at(1200), None);
+        let ends = expiry(&src, &dst, Direction::Forward);
+        proof { assert(is_example_limit(1500 * 1_000_000_000int, src, dst, Direction::Forward)); }
+        runtime_assert(same(ends, at(1500)));
+    }
+
+    /// pdd_spot: a visa ends with the authentication of the destination's user, whichever way the rule matched.
+    #[test]
+    fn spot_ends_with_user_authority() {
+        proof { lemma_keys_differ(); }
+        let src = holding("other", at(1200), None);
+        let dst = holding(key::USER_AUTHORITY, at(1500), None);
+        let ends = expiry(&src, &dst, Direction::Reverse);
+        proof { assert(is_example_limit(1500 * 1_000_000_000int, src, dst, Direction::Reverse)); }
+        runtime_assert(same(ends, at(1500)));
+    }
+
+    /// pdd_refute: a visa does not outlive the authentication of its destination.
+    #[cfg(pdd_refute = "outlives_authentication")]
+    #[test]
+    fn refute_outlives_authentication() {
+        proof { lemma_keys_differ(); }
+        let src = holding("other", at(1200), None);
+        let dst = holding(key::USER_AUTHORITY, at(1500), None);
+        let ends = expiry(&src, &dst, Direction::Forward);
+        runtime_assert(same(ends, at(LONGEST))); // must fail: outlives_authentication
+    }
+
+    /// pdd_spot: a visa ends when an actor's attributes are no longer known, though its rule asks for none that expires.
+    #[test]
+    fn spot_ends_when_unknown() {
+        proof { lemma_keys_differ(); }
+        let src = holding("other", at(1200), None);
+        let dst = holding("other", at(1200), Some(at(1500)));
+        let ends = expiry(&src, &dst, Direction::Forward);
+        proof { assert(is_example_limit(1500 * 1_000_000_000int, src, dst, Direction::Forward)); }
+        runtime_assert(same(ends, at(1500)));
+    }
+
+    /// pdd_refute: a visa does not outlive what is known about its source.
+    #[cfg(pdd_refute = "outlives_what_is_known")]
+    #[test]
+    fn refute_outlives_what_is_known() {
+        proof { lemma_keys_differ(); }
+        let src = holding("other", at(1200), Some(at(1500)));
+        let dst = holding("other", at(1200), None);
+        let ends = expiry(&src, &dst, Direction::Forward);
+        runtime_assert(same(ends, at(LONGEST))); // must fail: outlives_what_is_known
+    }
+
+    /// pdd_spot: a visa lives as long as the maximum lifetime at most. An attribute that no rule asks for does not shorten it.
+    #[test]
+    fn spot_lives_max_lifetime_at_most() {
+        proof { lemma_keys_differ(); }
+        let src = holding("role", at(200000), None);
+        let dst = holding("other", at(1200), None);
+        let ends = expiry(&src, &dst, Direction::Forward);
+        proof { assert(is_example_limit(3000 * 1_000_000_000int, src, dst, Direction::Forward)); }
+        runtime_assert(same(ends, at(LONGEST)));
+    }
+
+    /// pdd_refute: an attribute that no rule asks for does not shorten a visa.
+    #[cfg(pdd_refute = "unasked_attribute_shortens")]
+    #[test]
+    fn refute_unasked_attribute_shortens() {
+        proof { lemma_keys_differ(); }
+        let src = holding("role", at(200000), None);
+        let dst = holding("other", at(1200), None);
+        let ends = expiry(&src, &dst, Direction::Forward);
+        runtime_assert(same(ends, at(1200))); // must fail: unasked_attribute_shortens
+    }
+
+    } // verus!
 }
