@@ -2896,6 +2896,7 @@ mod request_spots {
     use crate::visa_mgr::BOOTSTRAP_VISA_ZPL;
     use crate::visa_mgr::{VisaRecheck, visa_verdict};
     use libeval::route::RouteKind;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use vstd::pervasive::runtime_assert;
     use zpr::vsapi_types::{DockPepType, EndpointT};
 
@@ -3127,6 +3128,56 @@ mod request_spots {
         }
     }
 
+    /// pdd_spot: a created visa passed every commit check, each spelled out here. Tells if a visa was created.
+    async fn spot_created_visa_passed_every_check() -> bool {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let hits = first_rule(Direction::Forward);
+        let expires = later(SystemTime::now(), hours(1));
+        let start = job.reading.start();
+        let (node, packet, route) = (&job.requesting_node, &job.packet_desc, some_route());
+        let mgr = visa_mgr(&asm);
+        match mgr.create_visa(&asm, node, packet, &hits[0], &route, "", 3, 7, expires, start).await {
+            Ok(_made) => {
+                proof {
+                    let record = _made.metadata;
+                    let (from, to) = (record.five_tuple.source_addr, record.five_tuple.dest_addr);
+                    assert(unrevoked(_made.visa.issuer_id));
+                    match record.path {
+                        Some(path) => {
+                            assert(route_up(route_links(route), Some(path@)));
+                            assert(path@.len() > 0 && traffic_enters_at(to, path@.last()));
+                            assert(none_overlapped(start, seq![from, to, record.requesting_node], path@));
+                        },
+                        None => {
+                            assert(route_up(route_links(route), None));
+                            assert(none_overlapped(start, seq![from, to, record.requesting_node], Seq::empty()));
+                        },
+                    }
+                }
+                true
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// pdd_refute: the commit checks don't refuse every visa.
+    #[cfg(pdd_refute = "every_visa_is_refused")]
+    async fn refute_every_visa_is_refused(relay: IpAddr) {
+        runtime_assert(created(relay).await.is_none()); // must fail: every_visa_is_refused
+    }
+
+    /// pdd_spot: a visa is refused if its path doesn't end where its destination docks, or that isn't known.
+    async fn spot_path_to_another_node_is_refused(end: Ipv6Addr, dock: Ipv4Addr) {
+        let asm = service().await;
+        let mgr = visa_mgr(&asm);
+        let path = [IpAddr::V6(end)];
+        let elsewhere = mgr.revoke_if_route_down(&asm, 1, &[], Some(&path), Some(IpAddr::V4(dock))).await;
+        runtime_assert(elsewhere.is_err());
+        let nowhere = mgr.revoke_if_route_down(&asm, 1, &[], Some(&path), None).await;
+        runtime_assert(nowhere.is_err());
+    }
+
     /// pdd_refute: not every node's copy grants something: one that only forwards grants nothing.
     #[cfg(pdd_refute = "every_copy_grants")]
     async fn refute_every_copy_grants(relay: IpAddr) {
@@ -3229,6 +3280,16 @@ mod request_spots {
     #[tokio::test]
     async fn run_spot_record_and_copy_match() {
         assert!(spot_record_and_copy_match(relay()).await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_created_visa_passed_every_check() {
+        assert!(spot_created_visa_passed_every_check().await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_path_to_another_node_is_refused() {
+        spot_path_to_another_node_is_refused(Ipv6Addr::LOCALHOST, Ipv4Addr::LOCALHOST).await;
     }
 
     #[tokio::test]
