@@ -2890,18 +2890,28 @@ mod request_spots {
     use super::tests::build_binding_test_asm;
     use super::*;
     use crate::test_helpers::make_policy_with_com_conditions;
+    use libeval::route::RouteKind;
     use vstd::pervasive::runtime_assert;
     use zpr::vsapi_types::{DockPepType, EndpointT};
 
     /// The node where the client of [build_binding_test_asm] docks.
     const NODE: &str = "fd5a:5052:3000::1";
 
+    /// The node between those of the client and the server.
+    fn relay() -> IpAddr {
+        "fd5a:5052:3000::3".parse().unwrap()
+    }
+
     verus! {
 
     // TRUSTED: test fixture; its policy allows only the packets of `opening_to(8080)`, which no contract says.
     #[verifier::external_body]
     async fn service() -> Arc<Assembly> {
-        build_binding_test_asm().await
+        let asm = build_binding_test_asm().await;
+        asm.topo_mgr.set_transit_nodes(&[relay()]);
+        // For the example where the server is not known, but may be authenticating.
+        asm.actor_mgr.register_aaa("fd5a:5052:4000::b".parse().unwrap(), relay(), anon_expiration());
+        asm
     }
 
     // TRUSTED: test fixture; it fills in the fields its contract states. Port `port` of the server, over TCP.
@@ -2944,10 +2954,10 @@ mod request_spots {
         make_policy_with_com_conditions(&[], &[])
     }
 
-    // TRUSTED: test fixture; a route within one node.
+    // TRUSTED: test fixture; from the client's node to the server's, through `relay()`.
     #[verifier::external_body]
     fn some_route() -> Route {
-        Route::new_direct(NODE.parse::<IpAddr>().unwrap().into())
+        Route { kind: RouteKind::Multihop, links: vec!["link-13".into(), "link-23".into()], cost: 2 }
     }
 
     // TRUSTED: test fixture; `hours` hours, of which no contract says how long they are.
@@ -3022,16 +3032,16 @@ mod request_spots {
         runtime_assert(!matches!(outcome, Ok(PolicyOutcome::Allow { .. })));
     }
 
-    /// pdd_refute: a policy with a rule can allow something.
-    #[cfg(pdd_refute = "a_rule_allows_nothing")]
-    async fn refute_a_rule_allows_nothing() {
+    /// pdd_refute: the policy of [service], which allows port 8080, doesn't deny it.
+    #[cfg(pdd_refute = "allowed_port_is_denied")]
+    async fn refute_allowed_port_is_denied() {
         let asm = service().await;
         let job = opening_to(&asm, 8080);
         let (src, dst) = ends(&asm, &job).await;
         let (from, to) = (*job.packet_desc.source_addr(), *job.packet_desc.dest_addr());
-        let policy = Arc::new(one_rule());
+        let policy = current_policy(&asm);
         let outcome = evaluate_against_policy(&asm, &src.actor, &dst.actor, &from, &to, &job.packet_desc, &policy);
-        runtime_assert(!matches!(outcome, Ok(PolicyOutcome::Allow { .. }))); // must fail: a_rule_allows_nothing
+        runtime_assert(!matches!(outcome, Ok(PolicyOutcome::Allow { .. }))); // must fail: allowed_port_is_denied
     }
 
     /// The code [visa_from_allow] denies with, if it does, when a visa must live `min` hours and lives a day at most.
@@ -3065,8 +3075,9 @@ mod request_spots {
         }
     }
 
-    /// Create a visa under policy version 3, installed as the 7th, and make the copy of the node that asked.
-    async fn created() -> (result: Option<(VisaWithMetadata, Visa)>)
+    /// Create a visa under policy version 3, installed as the 7th, with a path of three nodes, and make the copy of
+    /// `relay`, the one in the middle.
+    async fn created(relay: IpAddr) -> (result: Option<(VisaWithMetadata, Visa)>)
         ensures result matches Some((made, copy)) ==> {
             &&& made.metadata.policy_version == 3 && made.metadata.created_vinst == 7
             &&& copy.issuer_id == made.visa.issuer_id
@@ -3081,7 +3092,7 @@ mod request_spots {
         let (node, packet) = (&job.requesting_node, &job.packet_desc);
         let mgr = visa_mgr(&asm);
         match mgr.create_visa(&asm, node, packet, &hits[0], &some_route(), "", 3, 7, expires, start).await {
-            Ok(made) => match mgr.actualize_visa_for_target_node(made.visa.clone(), node).await {
+            Ok(made) => match mgr.actualize_visa_for_target_node(made.visa.clone(), &relay).await {
                 Ok(copy) => Some((made, copy)),
                 Err(_) => None,
             },
@@ -3091,8 +3102,8 @@ mod request_spots {
 
     /// pdd_spot: a visa's record keeps the policy's version apart from its installation, and a copy keeps the visa's id.
     /// Tells if a visa was created.
-    async fn spot_record_and_copy_match() -> bool {
-        match created().await {
+    async fn spot_record_and_copy_match(relay: IpAddr) -> bool {
+        match created(relay).await {
             Some((made, copy)) => {
                 runtime_assert(made.metadata.policy_version == 3);
                 runtime_assert(made.metadata.created_vinst == 7);
@@ -3105,16 +3116,16 @@ mod request_spots {
 
     /// pdd_refute: the record doesn't swap the two numbers.
     #[cfg(pdd_refute = "record_swaps_versions")]
-    async fn refute_record_swaps_versions() {
-        if let Some((made, _)) = created().await {
+    async fn refute_record_swaps_versions(relay: IpAddr) {
+        if let Some((made, _)) = created(relay).await {
             runtime_assert(made.metadata.created_vinst == 3); // must fail: record_swaps_versions
         }
     }
 
     /// pdd_refute: not every node's copy grants something: one that only forwards grants nothing.
     #[cfg(pdd_refute = "every_copy_grants")]
-    async fn refute_every_copy_grants() {
-        if let Some((_, copy)) = created().await {
+    async fn refute_every_copy_grants(relay: IpAddr) {
+        if let Some((_, copy)) = created(relay).await {
             runtime_assert(copy.dock_pep.is_some()); // must fail: every_copy_grants
         }
     }
@@ -3172,7 +3183,7 @@ mod request_spots {
 
     #[tokio::test]
     async fn run_spot_record_and_copy_match() {
-        assert!(spot_record_and_copy_match().await);
+        assert!(spot_record_and_copy_match(relay()).await);
     }
 
     #[tokio::test]

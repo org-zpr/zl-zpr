@@ -54,6 +54,8 @@ item already on it goes unnoticed by the script, so look for it in review.
   a wrong answer. Give the test `#[cfg(pdd_refute = "<name>")]`, and end the
   line of the one `runtime_assert` that must fail with `// must fail: <name>`.
   `verify.sh` fails if the verifier rejects anything else, or accepts it.
+  The assertion must be false for the real code too: a true one that the
+  contracts don't promise shows nothing. No script checks that.
 
 A new or changed contract needs both kinds.
 
