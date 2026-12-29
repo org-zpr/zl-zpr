@@ -48,10 +48,6 @@ use crate::journal::Bootstrap;
 use crate::logging::targets::API;
 use crate::policy_mgr::PolicySnapshot;
 
-/// Stands in for the ZPL source on a bootstrap visa, which has no matching com policy.
-/// The core-visa code reads it to tell a bootstrap visa from a core visa (J5c).
-pub const BOOTSTRAP_VISA_ZPL: &str = "<bootstrap: policy peering>";
-
 /// How long a bootstrap visa lives (operator decision, 2026-11-13, J3). It only has to carry the joiner's
 /// authentication: the joiner moves onto its own VSAPI visas once it has authenticated
 /// (J5a) and lets these expire (J5c). Five minutes covers the hand-off, the

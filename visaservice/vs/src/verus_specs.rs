@@ -6,17 +6,19 @@
 use crate::assembly::Assembly;
 use crate::db::VisaMetadata;
 use crate::error::ServiceError;
-use crate::journal::mark::Reading;
-use crate::visa_mgr::VisaMgr;
+use crate::journal::mark::{Invalidation, Reading, Scope as MarkScope, VisaReach};
+use crate::policy_mgr::PolicySnapshot;
+use crate::visa_mgr::{VisaMgr, VisaWithMetadata};
 use crate::visareq_worker::{Judged, VisaLifetimes};
 use libeval::actor::Actor;
 use libeval::attribute::{Attribute, key};
 use libeval::compolicy::CPolicy;
 use libeval::eval_result::{Direction, Hit};
 use libeval::policy::Policy;
-use libeval::route::Route;
+use libeval::route::{LinkId, Route};
 use libeval::verus_specs::*;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use vstd::prelude::*;
 use zpr::vsapi_types::{
@@ -94,6 +96,16 @@ pub struct ExVisaMgr(VisaMgr);
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExReading(Reading);
+
+// TRUSTED: opaque; [snapshot_policy] names the policy it captured.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExPolicySnapshot(PolicySnapshot);
+
+// TRUSTED: opaque; the proofs only pass it on.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExLinkId(LinkId);
 
 // TRUSTED: opaque; the proofs never use the channel.
 #[verifier::external_type_specification]
@@ -229,8 +241,76 @@ pub uninterp spec fn connects(route: Route, from: IpAddr, to: IpAddr) -> bool;
 /// The policy was the one in force.
 pub uninterp spec fn in_force(policy: Policy) -> bool;
 
-/// The visa's route was up after it was stored, and no revocation since `generation` may have missed it.
-pub uninterp spec fn passed_commit_checks(visa_id: u64, generation: u64) -> bool;
+/// The router had every link of the route up and, with a recorded path, joining its nodes in order.
+pub uninterp spec fn route_up(links: Seq<LinkId>, path: Option<Seq<IpAddr>>) -> bool;
+
+/// The traffic of the actor at the address entered the network at `node`.
+pub uninterp spec fn traffic_enters_at(addr: IpAddr, node: IpAddr) -> bool;
+
+/// The store had the visa, and no node's copy of it was revoked.
+pub uninterp spec fn unrevoked(visa_id: u64) -> bool;
+
+/// The mark knew of no operation covering one of the endpoints or the path that overlapped a request that read `start`.
+pub uninterp spec fn none_overlapped(start: u64, endpoints: Seq<IpAddr>, path: Seq<IpAddr>) -> bool;
+
+/// The router derived `path` for the route from the node `ingress`; `None` if the route stays on that node.
+pub uninterp spec fn leads_along(route: Route, ingress: IpAddr, path: Option<Seq<IpAddr>>) -> bool;
+
+/// The peering of the relay the visa was issued to still names the joiner it was minted for.
+pub uninterp spec fn peering_authorizes(snapshot: PolicySnapshot, metadata: VisaMetadata) -> bool;
+
+// ---- What the opaque types hold ----
+
+/// The links of a route, in order.
+pub uninterp spec fn route_links(route: Route) -> Seq<LinkId>;
+
+/// The policy a snapshot captured.
+pub uninterp spec fn snapshot_policy(snapshot: PolicySnapshot) -> Policy;
+
+// ---- When a stored visa may be delivered, and when a live one is kept ----
+
+/// The nodes on a recorded path.
+pub open spec fn nodes_of(path: Option<Vec<IpAddr>>) -> Option<Seq<IpAddr>> {
+    match path { Some(nodes) => Some(nodes@), None => None }
+}
+
+/// The nodes on the visa's path; none if it records no path.
+pub open spec fn path_or_none(metadata: VisaMetadata) -> Seq<IpAddr> {
+    match metadata.path { Some(nodes) => nodes@, None => Seq::empty() }
+}
+
+/// Whom an operation must name to cover the visa: its source, its destination and the node that asked for it.
+pub open spec fn ends_of(metadata: VisaMetadata) -> Seq<IpAddr> {
+    seq![metadata.five_tuple.source_addr, metadata.five_tuple.dest_addr, metadata.requesting_node]
+}
+
+/// After the visa was stored its route was up, its path ended where the destination docks, it was not revoked, and no
+/// operation that covers it overlapped the request, which read the mark as `start`.
+pub open spec fn passed_commit_checks(stored: VisaWithMetadata, route: Route, start: u64) -> bool {
+    &&& route_up(route_links(route), nodes_of(stored.metadata.path))
+    &&& stored.metadata.path matches Some(nodes) ==> nodes@.len() > 0
+        && traffic_enters_at(stored.metadata.five_tuple.dest_addr, nodes@.last())
+    &&& unrevoked(stored.visa.issuer_id)
+    &&& none_overlapped(start, ends_of(stored.metadata), path_or_none(stored.metadata))
+}
+
+/// The packet a live visa is judged by: its addresses and ports, as a flow in both directions that is open already.
+pub open spec fn judged_packet(metadata: VisaMetadata) -> PacketDesc {
+    PacketDesc { five_tuple: metadata.five_tuple, comm_flags: CommFlag::BiDirectional, opening: false }
+}
+
+/// The policy allows the visa's packet between the two actors, by a rule that gives the visa's own role, and the best
+/// route between the nodes they dock at takes the visa's stored path.
+pub open spec fn still_allowed(metadata: VisaMetadata, src: Actor, dst: Actor, policy: Policy) -> bool {
+    exists|hits: Seq<Hit>, own: int, route: Route, src_dock: IpAddr, dst_dock: IpAddr| {
+        &&& #[trigger] allowed_by(hits, src, dst, judged_packet(metadata), policy)
+        &&& 0 <= own < hits.len() && (#[trigger] hits[own]).direction == metadata.direction
+        &&& docked_at(src, metadata.five_tuple.source_addr, src_dock)
+        &&& docked_at(dst, metadata.five_tuple.dest_addr, dst_dock)
+        &&& #[trigger] connects(route, src_dock, dst_dock)
+        &&& leads_along(route, src_dock, nodes_of(metadata.path))
+    }
+}
 
 // ---- When a visa may be issued ----
 
@@ -362,5 +442,38 @@ pub assume_specification[ <Route as Clone>::clone ](route: &Route) -> (copy: Rou
 // TRUSTED: a derived clone.
 pub assume_specification[ <Visa as Clone>::clone ](visa: &Visa) -> (copy: Visa)
     ensures copy == *visa;
+
+// TRUSTED: returns a field.
+pub assume_specification[ PolicySnapshot::policy_arc ](snapshot: &PolicySnapshot) -> (policy: Arc<Policy>)
+    ensures *policy == snapshot_policy(*snapshot);
+
+// TRUSTED: compares the visa with the relay's peering, which no proof covers; the contract only names the answer.
+pub assume_specification[ crate::visa_bootstrap::bootstrap_visa_authorized ](
+    asm: &Assembly, snapshot: &PolicySnapshot, metadata: &VisaMetadata,
+) -> (authorized: bool)
+    ensures authorized ==> peering_authorizes(*snapshot, *metadata);
+
+// ---- Which operations can invalidate a visa ----
+
+/// The one key of the link between two nodes, whichever is named first.
+pub uninterp spec fn link_key(a: IpAddr, b: IpAddr) -> (IpAddr, IpAddr);
+
+/// The scope covers the visa: it names an actor at one of its endpoints, or a link its path crosses, or every visa.
+pub open spec fn reaches(scope: MarkScope, visa: VisaReach) -> bool {
+    match scope {
+        MarkScope::All => true,
+        MarkScope::Actors(actors) => exists|i: int| 0 <= i < visa.endpoints@.len()
+            && actors@.contains(#[trigger] visa.endpoints@[i]),
+        MarkScope::Links(links) => exists|i: int| 0 <= i < visa.path@.len() - 1
+            && links@.contains(link_key(#[trigger] visa.path@[i], visa.path@[i + 1])),
+    }
+}
+
+/// The operation covers the visa, and had not ended when a request read the mark as `start`: it was in progress then, or
+/// has begun since.
+pub open spec fn overlaps(op: Invalidation, start: u64, visa: VisaReach) -> bool {
+    &&& op.ended matches Some(end) ==> end > start
+    &&& reaches(op.scope, visa)
+}
 
 } // verus!

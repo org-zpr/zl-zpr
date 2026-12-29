@@ -7100,7 +7100,7 @@ mod tests {
                             .unwrap()
                             .unwrap();
                         assert_eq!(md.path, Some(path), "visa {id}: stitched path");
-                        assert_eq!(md.zpl, crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL);
+                        assert_eq!(md.zpl, crate::visa_mgr::BOOTSTRAP_VISA_ZPL);
                         for node in [relay, zode] {
                             let installed = asm
                                 .visa_mgr

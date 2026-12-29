@@ -913,6 +913,9 @@ for every policy, actor and packet:
 | `visa_from_allow` (`vs`) | The visa is for the first hit. Its only denial is for a visa that would live shorter than the minimum, whatever that is set to. |
 | `evaluate_against_policy` (`vs`) | An allow lists exactly the rules that allow the packet, where both actors dock and a route between those nodes. "Denied" means a rule denies the packet, and "no match" that no rule allows it. |
 | `VisaMgr::create_visa` (`vs`) | The visa is for the hit and the expiry it was given, and is returned only after the commit checks passed. |
+| `VisaMgr::run_commit_checks` and the two checks it calls (`vs`) | A stored visa becomes deliverable only after both checks passed: its route is up, its path ends where the destination docks, it is not revoked, and the mark knows of no overlapping operation on its source, destination, requesting node or path. |
+| `MarkState`, the in-progress mark (`vs`) | An operation that covers the visa and was in progress when the request read the mark, or began since, is never missed. A request is refused only for such an operation, or if the mark can't tell: more than 65,536 operations ended meanwhile, or the request no longer holds its reading. |
+| `visa_verdict` (`vs`) | A live visa is kept only if policy still allows its packet in the visa's own role, on its stored path. So one without an actor at either address is never kept (operator decision, 2026-12-29). A bootstrap visa is kept only while the relay's peering authorizes it. |
 | `VisaMgr::actualize_visa_for_target_node` (`vs`) | A node's copy has the visa's id and expiry. It grants what the visa grants or, on a node that only forwards, nothing. |
 | `Actor::get_authentication_expiration` | Authentication ends with the first to expire of the device's authority, the user's authority and the identity attributes the actor holds. |
 
@@ -928,13 +931,14 @@ Not proven:
   when one may be issued.
 - What the request path reads and calls: the actor store, the docking table, the router,
   how fresh an actor's attributes are (`judged_for_visa`), who may be made up as an actor
-  that isn't authenticated yet (`try_aaa_actor`), the session keys, the path, and the
-  commit checks after a visa is stored. The proofs name what each returned, and assume
-  that it is right.
+  that isn't authenticated yet (`try_aaa_actor`), the session keys, and the path. The
+  proofs name what each returned, and assume that it is right.
 - That what a request read still holds when its visa is issued. The commit checks are for
-  that.
-- Anything else in `vs`, such as the recheck of live visas (`visa_verdict`), revocation,
-  and the delivery of visas to the other nodes on the path.
+  that. They rest on each control operation raising the mark over every visa it can
+  invalidate, before it reads the visa set, and holding it until it is applied. Tests
+  check that for each operation; no proof does.
+- Which live visas an operation judges, and that it revokes those it must.
+- Anything else in `vs`, such as the delivery of visas to the other nodes on the path.
 - The lifetime of a bootstrap visa, a fixed 5 minutes: it is granted before the actor
   is authenticated, so `compute_expiration` plays no part.
 - Anything in the nodes, such as how a Zode reads the fields of a visa, or in the

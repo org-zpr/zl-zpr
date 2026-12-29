@@ -2889,8 +2889,14 @@ mod expiry_spots {
 mod request_spots {
     use super::tests::build_binding_test_asm;
     use super::*;
+    use crate::db::VisaMetadata;
+    use crate::policy_mgr::PolicySnapshot;
     use crate::test_helpers::make_policy_with_com_conditions;
+    #[cfg(verus_only)]
+    use crate::visa_mgr::BOOTSTRAP_VISA_ZPL;
+    use crate::visa_mgr::{VisaRecheck, visa_verdict};
     use libeval::route::RouteKind;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use vstd::pervasive::runtime_assert;
     use zpr::vsapi_types::{DockPepType, EndpointT};
 
@@ -3122,6 +3128,56 @@ mod request_spots {
         }
     }
 
+    /// pdd_spot: a created visa passed every commit check, each spelled out here. Tells if a visa was created.
+    async fn spot_created_visa_passed_every_check() -> bool {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let hits = first_rule(Direction::Forward);
+        let expires = later(SystemTime::now(), hours(1));
+        let start = job.reading.start();
+        let (node, packet, route) = (&job.requesting_node, &job.packet_desc, some_route());
+        let mgr = visa_mgr(&asm);
+        match mgr.create_visa(&asm, node, packet, &hits[0], &route, "", 3, 7, expires, start).await {
+            Ok(_made) => {
+                proof {
+                    let record = _made.metadata;
+                    let (from, to) = (record.five_tuple.source_addr, record.five_tuple.dest_addr);
+                    assert(unrevoked(_made.visa.issuer_id));
+                    match record.path {
+                        Some(path) => {
+                            assert(route_up(route_links(route), Some(path@)));
+                            assert(path@.len() > 0 && traffic_enters_at(to, path@.last()));
+                            assert(none_overlapped(start, seq![from, to, record.requesting_node], path@));
+                        },
+                        None => {
+                            assert(route_up(route_links(route), None));
+                            assert(none_overlapped(start, seq![from, to, record.requesting_node], Seq::empty()));
+                        },
+                    }
+                }
+                true
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// pdd_refute: the commit checks don't refuse every visa.
+    #[cfg(pdd_refute = "every_visa_is_refused")]
+    async fn refute_every_visa_is_refused(relay: IpAddr) {
+        runtime_assert(created(relay).await.is_none()); // must fail: every_visa_is_refused
+    }
+
+    /// pdd_spot: a visa is refused if its path doesn't end where its destination docks, or that isn't known.
+    async fn spot_path_to_another_node_is_refused(end: Ipv6Addr, dock: Ipv4Addr) {
+        let asm = service().await;
+        let mgr = visa_mgr(&asm);
+        let path = [IpAddr::V6(end)];
+        let elsewhere = mgr.revoke_if_route_down(&asm, 1, &[], Some(&path), Some(IpAddr::V4(dock))).await;
+        runtime_assert(elsewhere.is_err());
+        let nowhere = mgr.revoke_if_route_down(&asm, 1, &[], Some(&path), None).await;
+        runtime_assert(nowhere.is_err());
+    }
+
     /// pdd_refute: not every node's copy grants something: one that only forwards grants nothing.
     #[cfg(pdd_refute = "every_copy_grants")]
     async fn refute_every_copy_grants(relay: IpAddr) {
@@ -3145,6 +3201,46 @@ mod request_spots {
         let (src, _) = ends(&asm, &job).await;
         let resolved = resolve_actors_or_deny(&asm, &job, Some(src.actor), None).await;
         runtime_assert(resolved.is_err()); // must fail: one_unknown_is_denied
+    }
+
+    // TRUSTED: test fixture; the policy in force.
+    #[verifier::external_body]
+    fn snapshot(asm: &Assembly) -> PolicySnapshot {
+        asm.policy_mgr.get_current_snapshot()
+    }
+
+    /// The verdict on a live visa for the packet of `opening_to(8080)`, if no actor is at any address.
+    async fn verdict_without_actors() -> (verdict: Result<VisaRecheck, ServiceError>)
+        ensures
+            verdict != Ok::<_, ServiceError>(VisaRecheck::AllowSameRoute),
+    {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let metadata = VisaMetadata::new(
+            job.requesting_node, 1, 1, "allow".to_string(), Direction::Forward, None, &job.packet_desc,
+        );
+        proof {
+            reveal_strlit("allow");
+            reveal_strlit("<bootstrap: policy peering>");
+            assert("allow"@.len() != BOOTSTRAP_VISA_ZPL@.len());
+        }
+        let nobody = |_addr: &IpAddr| -> (actor: Result<Option<Actor>, ServiceError>)
+            ensures actor == Ok::<Option<Actor>, ServiceError>(None)
+            { Ok(None) };
+        visa_verdict(&asm, &metadata, &snapshot(&asm), nobody)
+    }
+
+    /// pdd_spot: policy never says that a visa between addresses without actors is still allowed.
+    async fn spot_verdict_without_actors() {
+        let verdict = verdict_without_actors().await;
+        runtime_assert(!matches!(verdict, Ok(VisaRecheck::AllowSameRoute)));
+    }
+
+    /// pdd_refute: a visa between addresses without actors isn't kept.
+    #[cfg(pdd_refute = "kept_without_actors")]
+    async fn refute_kept_without_actors() {
+        let verdict = verdict_without_actors().await;
+        runtime_assert(matches!(verdict, Ok(VisaRecheck::AllowSameRoute))); // must fail: kept_without_actors
     }
 
     /// pdd_spot: a hit without a route takes the default route.
@@ -3187,7 +3283,22 @@ mod request_spots {
     }
 
     #[tokio::test]
+    async fn run_spot_created_visa_passed_every_check() {
+        assert!(spot_created_visa_passed_every_check().await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_path_to_another_node_is_refused() {
+        spot_path_to_another_node_is_refused(Ipv6Addr::LOCALHOST, Ipv4Addr::LOCALHOST).await;
+    }
+
+    #[tokio::test]
     async fn run_spot_two_unknown_actors_are_denied() {
         spot_two_unknown_actors_are_denied().await;
+    }
+
+    #[tokio::test]
+    async fn run_spot_verdict_without_actors() {
+        spot_verdict_without_actors().await;
     }
 }

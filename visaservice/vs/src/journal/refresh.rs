@@ -59,8 +59,7 @@ use crate::freshness::{Enrichment, PAST_VALIDITY};
 use crate::logging::targets::JOURNAL;
 
 use crate::trusted_services::is_anchor;
-use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
-use crate::visa_mgr::visa_verdict;
+use crate::visa_mgr::{BOOTSTRAP_VISA_ZPL, visa_verdict};
 use crate::visareq_worker::judged_for_visa;
 
 /// What the queryable trusted services vend for the actor at `actor` now:
@@ -1107,7 +1106,8 @@ mod tests {
             attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
         let client = fixture_client();
         let provider: IpAddr = "fd5a:5052:4000::b".parse().unwrap();
-        let start = asm.journal.mark.read().start();
+        let reading = asm.journal.mark.read();
+        let start = reading.start();
         let (op, gate) = gated(refresh_to(&asm, client, "blue"));
         let (parked, resume) = race_gate::arm(gate, race_gate::Point::AfterPlan);
         let refreshing = tokio::spawn({
@@ -2264,8 +2264,7 @@ mod tests {
 
     /// A node whose attributes from a queryable service are unknown at their
     /// deadline, holding nothing from it, has its visas revoked unjudged --
-    /// here one to the visa service's address, whose other end is not
-    /// stored, so judged it would be kept -- but keeps its join, its core
+    /// here one to the visa service's address -- but keeps its join, its core
     /// visas, and its bootstrap visa as its peering decides (none authorizes
     /// it here).
     #[tokio::test]

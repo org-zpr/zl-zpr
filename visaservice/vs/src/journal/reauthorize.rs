@@ -33,8 +33,7 @@ use crate::error::{ServiceError, StoreError};
 use crate::freshness::Enrichment;
 use crate::logging::targets::JOURNAL;
 use crate::login_nonce::Reservation;
-use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
-use crate::visa_mgr::{VisaRecheck, visa_verdict};
+use crate::visa_mgr::{BOOTSTRAP_VISA_ZPL, VisaRecheck, visa_verdict};
 
 /// Why a reauthorize is superseded when the actor's session has ended since
 /// the caller loaded it (the node re-authenticated, or the actor left).
@@ -529,8 +528,8 @@ fn plan(
 ///   peering decides ([revokes]).
 /// - The rest are judged, every other end with its credential-borne claims
 ///   that are not fresh marked expired ([crate::attr_refresh::judged]). A
-///   visa that cannot be judged is revoked. A visa whose other actor is not
-///   stored (an anonymous AAA actor) is kept, as the sweep keeps it.
+///   visa that cannot be judged is revoked, and so is one whose other actor
+///   is not stored.
 pub(super) fn no_longer_allowed(
     asm: &Assembly,
     visa_writes: &HeldVisaWrites<'_>,
@@ -604,10 +603,7 @@ pub(super) fn revokes(
     if !enriched && !bootstrap {
         return true; // unknown means no
     }
-    !matches!(
-        verdict(),
-        Some(VisaRecheck::AllowSameRoute | VisaRecheck::SkipUnresolvedActor)
-    )
+    !matches!(verdict(), Some(VisaRecheck::AllowSameRoute))
 }
 
 /// Bring memory in line with a reauthorize whose commit has landed, and

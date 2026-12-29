@@ -425,7 +425,7 @@ mod tests {
     use crate::connection_control::actor_session;
     use crate::db::FaultMode;
     use crate::test_harness::{Harness, Net, NodeConn, local};
-    use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
+    use crate::visa_mgr::BOOTSTRAP_VISA_ZPL;
     use crate::visareq_worker::race_gate;
     use std::rc::Rc;
     use std::time::Duration;
