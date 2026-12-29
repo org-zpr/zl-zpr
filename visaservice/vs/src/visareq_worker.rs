@@ -34,7 +34,7 @@ use libeval::route::Route;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 use vstd::prelude::*;
 use zpr::vsapi_types::{DenyCode, PacketDesc, Visa};
 
@@ -47,13 +47,15 @@ use crate::logging::targets::VREQ;
 use crate::packet::describe_five_tuple;
 #[cfg(verus_only)]
 use crate::verus_specs::*;
-use crate::visa_mgr::VisaWithMetadata;
+use crate::visa_mgr::{VisaMgr, VisaWithMetadata};
 use crate::visa_policy::{
     PolicyOutcome, evaluate_against_policy, resolve_docking_node, route_for_allow,
 };
-use crate::{config, net_mgr};
+use crate::{config, net_mgr, vreq_log};
 #[cfg(verus_only)]
 use libeval::verus_specs::*;
+
+verus! {
 
 pub enum VisaDecision {
     Allow(Visa, Route),
@@ -76,6 +78,21 @@ pub struct VisaRequestJob {
     // A channel to send the result back to the requester.
     response_chan: oneshot::Sender<VisaRequestResult>,
 }
+
+/// The shortest and the longest time a visa may live when it is granted.
+#[derive(Clone, Copy)]
+pub struct VisaLifetimes {
+    pub min: Duration,
+    pub max: Duration,
+}
+
+} // verus!
+
+/// The lifetimes this service grants visas with.
+const VISA_LIFETIMES: VisaLifetimes = VisaLifetimes {
+    min: config::MIN_VISA_LIFETIME,
+    max: config::MAX_VISA_LIFETIME,
+};
 
 /// Visa requests come into the arena where they are processed by workers, up to
 /// `max_concurrent` at a time.
@@ -268,7 +285,7 @@ impl VisaRequestJob {
 /// This is just a rough sketch for now.
 async fn process_visa_request_job(asm: Arc<Assembly>, job: VisaRequestJob) {
     // Run the job, send the result back over the job response channel.
-    let vrr = process_visa_request(asm.clone(), &job).await;
+    let vrr = process_visa_request(asm.clone(), &job, VISA_LIFETIMES).await;
     #[cfg(test)]
     race_gate::pause_if_gated(&job.requesting_node, race_gate::Point::AfterDecision).await;
     job.complete(vrr);
@@ -285,8 +302,6 @@ pub struct Judged {
     /// granted on it: past it the actor is unknown. `None` if nothing does.
     pub known_until: Option<SystemTime>,
 }
-
-} // verus!
 
 /// `actor` as a decision judges it: the one function that judges an actor's
 /// attributes, for a visa request and for a change deadline's recheck.
@@ -305,11 +320,12 @@ pub struct Judged {
 ///
 /// ## Errors
 /// [ServiceError::AttributesIndeterminate] if the actor is unknown.
-pub(crate) fn judged_for_visa(
-    asm: &Assembly,
-    actor: &Actor,
-    stored: bool,
-) -> Result<Judged, ServiceError> {
+// TRUSTED: reads the freshness of the actor's attributes; the contract only names what was read, and which actors are not
+// looked up at all.
+#[verifier::external_body]
+pub(crate) fn judged_for_visa(asm: &Assembly, actor: &Actor, stored: bool) -> (result: Result<Judged, ServiceError>)
+    ensures result matches Ok(judged) ==> judged_as(*actor, stored, judged),
+{
     let exempt = actor
         .get_zpr_addr()
         .is_some_and(|addr| crate::attr_refresh::never_looked_up(asm, addr));
@@ -338,7 +354,18 @@ pub(crate) fn judged_for_visa(
 }
 
 /// Run visa request.
-async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaRequestResult {
+async fn process_visa_request(
+    asm: Arc<Assembly>,
+    job: &VisaRequestJob,
+    lifetimes: VisaLifetimes,
+) -> (result: VisaRequestResult)
+    ensures
+        // A visa is issued only for what policy allows between the two actors, to a node where one of them docks, and it
+        // grants and lasts no more than that.
+        result matches Ok(VisaDecision::Allow(visa, _)) ==> rightly_issued(
+            visa, job.packet_desc, job.requesting_node, lifetimes,
+        ),
+{
     #[cfg(test)]
     race_gate::pause_if_gated(&job.requesting_node, race_gate::Point::BeforeRequest).await;
     // The in-progress mark, read by the caller before anything the decision rests
@@ -360,20 +387,14 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
     let source_zpr_addr = match source_actor.get_zpr_addr() {
         Some(addr) => *addr,
         None => {
-            debug!(target: VREQ,
-                "visa request from {:?} denied: source actor {:?} has no ZPR address",
-                job.requesting_node, source_actor
-            );
+            vreq_log::no_address(&job.requesting_node, "source", &source_actor);
             return Ok(VisaDecision::Deny(DenyCode::SourceNotFound));
         }
     };
     let dest_zpr_addr = match dest_actor.get_zpr_addr() {
         Some(addr) => *addr,
         None => {
-            debug!(target: VREQ,
-                "visa request from {:?} denied: dest actor {:?} has no ZPR address",
-                job.requesting_node, dest_actor
-            );
+            vreq_log::no_address(&job.requesting_node, "dest", &dest_actor);
             return Ok(VisaDecision::Deny(DenyCode::DestNotFound));
         }
     };
@@ -400,14 +421,7 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
     let src_dock = resolve_docking_node(&asm, &source_actor, &source_zpr_addr);
     let dst_dock = resolve_docking_node(&asm, &dest_actor, &dest_zpr_addr);
     if src_dock != Some(job.requesting_node) && dst_dock != Some(job.requesting_node) {
-        warn!(target: VREQ,
-            "visa request from node {} denied: flow {} is between actors not docked at \
-             the requesting node (source docks at {:?}, dest docks at {:?})",
-            job.requesting_node,
-            describe_five_tuple(&job.packet_desc.five_tuple),
-            src_dock,
-            dst_dock
-        );
+        vreq_log::not_docked_at_requester(&job.requesting_node, &job.packet_desc, &src_dock, &dst_dock);
         return Ok(VisaDecision::Deny(DenyCode::NoMatch));
     }
 
@@ -423,11 +437,7 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
     let (source, dest) = match judged {
         (Ok(source), Ok(dest)) => (source, dest),
         (Err(e), _) | (_, Err(e)) => {
-            info!(target: VREQ,
-                "visa request from node {} denied: flow {}: {e}",
-                job.requesting_node,
-                describe_five_tuple(&job.packet_desc.five_tuple)
-            );
+            vreq_log::attributes_unknown(&job.requesting_node, &job.packet_desc, &e);
             return Ok(VisaDecision::Deny(DenyCode::NoReason));
         }
     };
@@ -442,7 +452,7 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
     // Docking-node resolution, routing, and policy eval all live in the shared
     // core (used by the Phase 2 sweep too). Actor resolution above stays
     // per-caller — the request path fabricates AAA and denies on missing.
-    let policy = asm.policy_mgr.get_current();
+    let policy = current_policy(&asm);
     let outcome = evaluate_against_policy(
         &asm,
         &source.actor,
@@ -470,21 +480,20 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
             // exactly the oracle and unrequested pushes the early check exists
             // to prevent. Same deliberate Deny(NoMatch) + server-side warn.
             if src_dock != job.requesting_node && dst_dock != job.requesting_node {
-                warn!(target: VREQ,
-                    "visa request from node {} denied: docking moved during the request; \
-                     flow {} is no longer between actors docked at the requesting node \
-                     (source docks at {:?}, dest docks at {:?})",
-                    job.requesting_node,
-                    describe_five_tuple(&job.packet_desc.five_tuple),
-                    src_dock,
-                    dst_dock
-                );
+                vreq_log::docking_moved(&job.requesting_node, &job.packet_desc, &src_dock, &dst_dock);
                 return Ok(VisaDecision::Deny(DenyCode::NoMatch));
             }
             // Test seam (zl-zipline#248): a revocation landing between the
             // evaluation and the store. Compiled out of release.
             #[cfg(test)]
             race_gate::pause_if_gated(&job.requesting_node, race_gate::Point::AfterEval).await;
+            proof {
+                assert(judged_as(source_actor, stored.0, source) && judged_as(dest_actor, stored.1, dest));
+                assert(is_actor_at(job.packet_desc.five_tuple.source_addr, stored.0, source));
+                assert(is_actor_at(job.packet_desc.five_tuple.dest_addr, stored.1, dest));
+                assert(allowed_by(hits@, source.actor, dest.actor, job.packet_desc, *policy));
+                assert(docks(source.actor, src_dock) && docks(dest.actor, dst_dock));
+            }
             visa_from_allow(
                 asm.clone(),
                 job,
@@ -494,12 +503,15 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
                 default_route,
                 &source,
                 &dest,
+                lifetimes,
             )
             .await
         }
         PolicyOutcome::Deny(code) => Ok(VisaDecision::Deny(code)),
     }
 }
+
+} // verus!
 
 /// Run one visa request end to end, for tests in other modules. A [VisaRequestJob]'s response
 /// channel is private, so they cannot drive [process_visa_request] themselves.
@@ -510,7 +522,7 @@ pub(crate) async fn process_visa_request_for_test(
     pkt: PacketDesc,
 ) -> VisaRequestResult {
     let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
-    process_visa_request(asm, &job).await
+    process_visa_request(asm, &job, VISA_LIFETIMES).await
 }
 
 /// Fabricate an AAA actor for an anonymous endpoint at the given address.
@@ -529,6 +541,8 @@ fn fabricate_aaa_actor(anon_addr: &IpAddr, expiration: SystemTime) -> Actor {
     let _ = anon_actor.add_identity_key(0, key::CN);
     anon_actor
 }
+
+verus! {
 
 /// Given that we have an ALLOW decision, pass the hist list in here and we will pick the first
 /// hit and create a visa based on it.
@@ -558,54 +572,59 @@ async fn visa_from_allow(
     default_route: Option<Route>,
     src: &Judged,
     dst: &Judged,
-) -> Result<VisaDecision, ServiceError> {
-    debug_assert!(!hits.is_empty(), "allow decision with no hits"); // should never happen.
+    lifetimes: VisaLifetimes,
+) -> (result: Result<VisaDecision, ServiceError>)
+    requires
+        // An allow has at least one hit.
+        hits@.len() > 0,
+    ensures
+        // The visa grants what the first hit allows, and lasts as long as that allows and no longer.
+        result matches Ok(VisaDecision::Allow(visa, _)) ==> grants_hit(
+            visa, job.packet_desc, hits@[0], *src, *dst, *policy, lifetimes,
+        ),
+        // Its route is the hit's own, or else the default route.
+        result matches Ok(VisaDecision::Allow(_, route)) ==> match hits@[0].route {
+            Some(own) => route == own,
+            None => default_route == Some(route),
+        },
+        // The only denial here is for a visa that would live too short.
+        result matches Ok(VisaDecision::Deny(code)) ==> code is NoReason && lives_too_short(
+            hits@[0], *src, *dst, *policy, lifetimes,
+        ),
+{
+    // TODO: For now we pick the first hit.
+    let hit = &hits[0];
     let policy_version = policy.get_version().unwrap_or(0);
     let vinst = policy.vinst();
-    // TODO: For now we pick the first hit.
     let zpl = policy
-        .get_cpol_source(hits[0].match_idx)
+        .get_cpol_source(hit.match_idx)
         .unwrap_or("")
         .to_string();
 
     let allowed_route: Route = route_for_allow(hits, default_route)?;
 
-    let (expiration, gate) = compute_expiration(
-        src,
-        dst,
-        policy,
-        &hits[0],
-        SystemTime::now(),
-        config::MAX_VISA_LIFETIME,
-    )?;
-    debug!(target: VREQ,
-        "visa request computed expiration {expiration:?} (gate: {gate})"
-    );
+    let (expiration, gate) =
+        compute_expiration(src, dst, policy, hit, SystemTime::now(), lifetimes.max)?;
+    proof { assert(is_expiry(instant(expiration), *hit, *src, *dst, *policy, lifetimes)); }
+    vreq_log::expiration_computed(&expiration, &gate);
 
     // Too little time left to be usable. Deny rather than issue a visa that cannot be
     // installed before it lapses -- and that the store would silently discard.
     let now = SystemTime::now();
-    if expiration < now + config::MIN_VISA_LIFETIME {
-        let left = expiration.duration_since(now).unwrap_or_default();
-        warn!(target: VREQ,
-            "visa request from node {} denied: flow {} would get a visa living {:?}, \
-             under the minimum {:?} (limited by {})",
-            job.requesting_node,
-            describe_five_tuple(&job.packet_desc.five_tuple),
-            left,
-            config::MIN_VISA_LIFETIME,
-            gate
+    if expiration < later(now, lifetimes.min) {
+        proof { assert(clock_read(instant(now))); }
+        vreq_log::lifetime_too_short(
+            &job.requesting_node, &job.packet_desc, &expiration, &now, &lifetimes.min, &gate,
         );
         return Ok(VisaDecision::Deny(DenyCode::NoReason));
     }
 
-    let visawmd = asm
-        .visa_mgr
+    let visawmd = visa_mgr(&asm)
         .create_visa(
             &asm,
             &job.requesting_node,
             &job.packet_desc,
-            &hits[0],
+            hit,
             &allowed_route,
             zpl,
             policy_version,
@@ -617,20 +636,37 @@ async fn visa_from_allow(
 
     // Clone the visa for the requesting node before moving visawmd into the background task.
     let visa_for_requester = visawmd.visa.clone();
-    let req_node = job.requesting_node;
-    let asm_bg = asm.clone();
-    tokio::spawn(async move {
-        distribute_visa_on_path(asm_bg, visawmd, req_node).await;
-    });
+    distribute_in_background(asm.clone(), visawmd, job.requesting_node);
 
-    let visa = asm
-        .visa_mgr
+    let visa = visa_mgr(&asm)
         .actualize_visa_for_target_node(visa_for_requester, &job.requesting_node)
         .await?;
     Ok(VisaDecision::Allow(visa, allowed_route))
 }
 
-verus! {
+// TRUSTED: returns a field.
+#[verifier::external_body]
+fn visa_mgr(asm: &Assembly) -> &VisaMgr {
+    &asm.visa_mgr
+}
+
+/// The policy in force.
+// TRUSTED: returns a field of the policy manager; the contract only names what was read.
+#[verifier::external_body]
+fn current_policy(asm: &Assembly) -> (policy: Arc<Policy>)
+    ensures in_force(*policy),
+{
+    asm.policy_mgr.get_current()
+}
+
+/// Send the visa's copies to the other nodes on its path, in a task of its own.
+// TRUSTED: starts a task that nothing here waits for; no proof covers what it does.
+#[verifier::external_body]
+fn distribute_in_background(asm: Arc<Assembly>, visawmd: VisaWithMetadata, requesting_node: IpAddr) {
+    tokio::spawn(async move {
+        distribute_visa_on_path(asm, visawmd, requesting_node).await;
+    });
+}
 
 /// The time `by` after `time`.
 // TRUSTED: the standard library's addition; test_later_contract in this file checks it. It panics if the sum is out of
@@ -816,6 +852,8 @@ async fn distribute_visa_on_path(
     join_all(push_futures).await;
 }
 
+verus! {
+
 /// Resolves a pair of optional actors into concrete actors. One side may be missing because
 /// it is an unauthenticated actor reaching an auth service over an AAA address, in which case
 /// we fabricate it; anything else missing is a deny.
@@ -827,7 +865,17 @@ async fn resolve_actors_or_deny(
     job: &VisaRequestJob,
     mut source_actor: Option<Actor>,
     mut dest_actor: Option<Actor>,
-) -> Result<(Actor, Actor), VisaDecision> {
+) -> (result: Result<(Actor, Actor), VisaDecision>)
+    ensures
+        // An actor that was found is kept. Only one that was not is made up, for the packet's own address, and never both.
+        result matches Ok((source, dest)) ==> {
+            &&& source_actor is Some || dest_actor is Some
+            &&& match source_actor { Some(found) => source == found, None => made_up(job.packet_desc.five_tuple.source_addr, source) }
+            &&& match dest_actor { Some(found) => dest == found, None => made_up(job.packet_desc.five_tuple.dest_addr, dest) }
+        },
+        // Otherwise the request is denied.
+        result matches Err(decision) ==> decision is Deny,
+{
     if source_actor.is_some() && dest_actor.is_some() {
         return Ok((source_actor.unwrap(), dest_actor.unwrap()));
     }
@@ -845,7 +893,7 @@ async fn resolve_actors_or_deny(
         (job.packet_desc.source_addr(), job.packet_desc.dest_addr())
     };
 
-    let expiration = SystemTime::now() + config::DEFAULT_ANON_AUTH_EXPIRATION;
+    let expiration = anon_expiration();
 
     // The missing side names its own deny code.
     let deny = if missing_source {
@@ -863,16 +911,13 @@ async fn resolve_actors_or_deny(
         expiration,
     )
     .await
-    .map_err(VisaDecision::Deny)?
     {
-        Some(actor) => actor,
-        None => {
+        Ok(Some(actor)) => actor,
+        Err(code) => return Err(VisaDecision::Deny(code)),
+        Ok(None) => {
             // Names the requesting node and the flow: without them a denial for an
             // unconnected peer is indistinguishable from a genuine AAA miss.
-            warn!(target: VREQ,
-                "visa denied ({deny:?}) for node {}: {anon_addr} has no actor and is not a registered AAA address (peer {candidate_addr}, flow {})",
-                job.requesting_node, describe_five_tuple(&job.packet_desc.five_tuple)
-            );
+            vreq_log::no_actor(&job.requesting_node, &job.packet_desc, &deny, anon_addr, candidate_addr);
             return Err(VisaDecision::Deny(deny));
         }
     };
@@ -886,12 +931,21 @@ async fn resolve_actors_or_deny(
     Ok((source_actor.unwrap(), dest_actor.unwrap()))
 }
 
+/// Until when an actor made up now is authenticated.
+// TRUSTED: the clock and a constant; no contract mentions it.
+#[verifier::external_body]
+fn anon_expiration() -> SystemTime {
+    SystemTime::now() + config::DEFAULT_ANON_AUTH_EXPIRATION
+}
+
 /// Tries to resolve `anon_addr` as an unauthenticated actor using an AAA address to reach an
 /// authentication service.
 ///
 /// `Ok(None)` means this is not an AAA case at all, so the caller should deny with the
 /// missing side's code. `Err(code)` means it is an AAA case but a denied one, and the code
 /// names whichever endpoint is actually at fault.
+// TRUSTED: checks the address against the AAA networks and table; the contract only names the actor it makes up.
+#[verifier::external_body]
 async fn try_aaa_actor(
     asm: &Arc<Assembly>,
     job: &VisaRequestJob,
@@ -899,7 +953,9 @@ async fn try_aaa_actor(
     candidate_addr: &IpAddr,
     missing_source: bool,
     expiration: SystemTime,
-) -> Result<Option<Actor>, DenyCode> {
+) -> (result: Result<Option<Actor>, DenyCode>)
+    ensures result matches Ok(Some(actor)) ==> made_up(*anon_addr, actor),
+{
     if missing_source {
         // Request side: the anonymous actor must be in the requesting node's AAA subnet,
         // and the destination must actually be a registered auth service.
@@ -941,10 +997,16 @@ async fn try_aaa_actor(
 }
 
 // Lookup source and destination actors in the DB based on ZPR address.
+// TRUSTED: reads the actor store; the contract only names what was read, for which address.
+#[verifier::external_body]
 async fn get_actors(
     asm: &Arc<Assembly>,
     job: &VisaRequestJob,
-) -> Result<(Option<Actor>, Option<Actor>), ServiceError> {
+) -> (result: Result<(Option<Actor>, Option<Actor>), ServiceError>)
+    ensures
+        result matches Ok((Some(source), _)) ==> stored_at(job.packet_desc.five_tuple.source_addr, source),
+        result matches Ok((_, Some(dest))) ==> stored_at(job.packet_desc.five_tuple.dest_addr, dest),
+{
     // TODO: The source or destination could be from an unauthenticated adapter
     // using an AAA address to talk to an authentication service.
 
@@ -986,6 +1048,8 @@ async fn get_actors(
     Ok((source_actor, dest_actor))
 }
 
+} // verus!
+
 /// Test-only rendezvous for racing state changes against an in-flight request
 /// or write (zipline#183 review, Codex P1; zl-zipline#248). A test arms a gate
 /// for its (unique) node address at one named [Point]; the code under test parks
@@ -999,6 +1063,8 @@ pub(crate) mod race_gate {
     use std::sync::{Arc, Mutex, OnceLock};
 
     use tokio::sync::Notify;
+
+    vstd::prelude::verus! {
 
     /// Where a gated request or write parks.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1066,6 +1132,8 @@ pub(crate) mod race_gate {
         BeforeReauthAsk,
     }
 
+    } // verus!
+
     struct Gate {
         point: Point,
         parked: Arc<Notify>,
@@ -1129,8 +1197,12 @@ pub(crate) mod race_gate {
         gates().lock().unwrap().remove(node);
     }
 
+    vstd::prelude::verus! {
+
     /// Called at `point`: if a gate is armed there for `node`, signal the test
     /// and wait to be resumed. No-op (and lock-only cost) otherwise.
+    // TRUSTED: test builds only; waits, and changes nothing a contract mentions.
+    #[verifier::external_body]
     pub(crate) async fn pause_if_gated(node: &IpAddr, point: Point) {
         let armed = {
             let map = gates().lock().unwrap();
@@ -1146,6 +1218,8 @@ pub(crate) mod race_gate {
             resume.notified().await;
         }
     }
+
+    } // verus!
 }
 
 #[cfg(test)]
@@ -1340,6 +1414,7 @@ mod tests {
             Some(route),
             &unbounded(src_actor),
             &unbounded(dst_actor),
+            VISA_LIFETIMES,
         )
         .await;
         let visa = match result {
@@ -1392,6 +1467,7 @@ mod tests {
             Some(route),
             &unbounded(src_actor),
             &unbounded(dst_actor),
+            VISA_LIFETIMES,
         )
         .await;
 
@@ -1857,7 +1933,9 @@ mod tests {
         )
         .unwrap();
         let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
-        let result = process_visa_request(asm, &job).await.unwrap();
+        let result = process_visa_request(asm, &job, VISA_LIFETIMES)
+            .await
+            .unwrap();
         assert!(matches!(result, VisaDecision::Deny(DenyCode::NoMatch)));
     }
 
@@ -1876,7 +1954,9 @@ mod tests {
         )
         .unwrap();
         let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
-        let result = process_visa_request(asm, &job).await.unwrap();
+        let result = process_visa_request(asm, &job, VISA_LIFETIMES)
+            .await
+            .unwrap();
         assert!(matches!(result, VisaDecision::Deny(DenyCode::NoMatch)));
     }
 
@@ -1894,7 +1974,9 @@ mod tests {
         )
         .unwrap();
         let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
-        let result = process_visa_request(asm, &job).await.unwrap();
+        let result = process_visa_request(asm, &job, VISA_LIFETIMES)
+            .await
+            .unwrap();
         assert!(matches!(result, VisaDecision::Deny(DenyCode::NoRoute)));
     }
 
@@ -1916,7 +1998,9 @@ mod tests {
         let requesting_node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
         let pkt = PacketDesc::new_tcp("fd5a:5052:4000::a", "fd5a:5052:4000::b", 1234, 80).unwrap();
         let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
-        let result = process_visa_request(asm, &job).await.unwrap();
+        let result = process_visa_request(asm, &job, VISA_LIFETIMES)
+            .await
+            .unwrap();
         assert!(
             matches!(result, VisaDecision::Deny(DenyCode::NoRoute)),
             "expected NoRoute"
@@ -1945,7 +2029,9 @@ mod tests {
 
         let pkt = PacketDesc::new_tcp("fd5a:5052:4000::a", "fd5a:5052:4000::b", 1234, 80).unwrap();
         let (job, _rx) = VisaRequestJob::new(a, pkt, asm.journal.mark.read());
-        let result = process_visa_request(asm, &job).await.unwrap();
+        let result = process_visa_request(asm, &job, VISA_LIFETIMES)
+            .await
+            .unwrap();
         assert!(
             matches!(result, VisaDecision::Deny(DenyCode::NoMatch)),
             "expected routing to succeed (NoMatch from the empty policy)"
@@ -1976,7 +2062,9 @@ mod tests {
         )
         .unwrap();
         let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
-        let result = process_visa_request(asm, &job).await.unwrap();
+        let result = process_visa_request(asm, &job, VISA_LIFETIMES)
+            .await
+            .unwrap();
         assert!(matches!(result, VisaDecision::Deny(DenyCode::NoMatch)));
     }
 
@@ -2000,7 +2088,9 @@ mod tests {
         )
         .unwrap();
         let (fwd_job, _rx) = VisaRequestJob::new(node_a_addr, fwd_pkt, asm.journal.mark.read());
-        let _ = process_visa_request(asm.clone(), &fwd_job).await.unwrap();
+        let _ = process_visa_request(asm.clone(), &fwd_job, VISA_LIFETIMES)
+            .await
+            .unwrap();
 
         // Confirm the AAA table now maps the address to node A.
         assert_eq!(
@@ -2020,7 +2110,9 @@ mod tests {
         )
         .unwrap();
         let (ret_job, _rx) = VisaRequestJob::new(node_b_addr, ret_pkt, asm.journal.mark.read());
-        let result = process_visa_request(asm, &ret_job).await.unwrap();
+        let result = process_visa_request(asm, &ret_job, VISA_LIFETIMES)
+            .await
+            .unwrap();
 
         // Deny(NoMatch) means routing resolved correctly; the request reached policy eval.
         // Deny(DestNotFound) would mean the table lookup failed (the old bug).
@@ -2039,7 +2131,7 @@ mod tests {
     //   links N1<->N2 (the flow's route) and N1<->N3, N2<->N3 (N3 is connected,
     //   just not docking either endpoint)
     //   policy: unconditional ALLOW for svc:web on TCP 8080
-    async fn build_binding_test_asm() -> Arc<Assembly> {
+    pub(super) async fn build_binding_test_asm() -> Arc<Assembly> {
         build_binding_test_asm_in("fd5a:5052:3000", "fd5a:5052:4000").await
     }
 
@@ -2126,6 +2218,28 @@ mod tests {
         PacketDesc::new_tcp("fd5a:5052:4000::a", "fd5a:5052:4000::b", 12345, 9999).unwrap()
     }
 
+    /// The contract of [get_actors]: each end is the actor stored at the packet's own address
+    /// for it, and `None` if there is none.
+    #[tokio::test]
+    async fn test_get_actors_contract() {
+        let asm = build_binding_test_asm().await;
+        let node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
+        let (a, b, none) = (
+            "fd5a:5052:4000::a",
+            "fd5a:5052:4000::b",
+            "fd5a:5052:4000::c",
+        );
+        for (src, dst) in [(a, b), (b, a), (a, none), (none, b)] {
+            let packet = PacketDesc::new_tcp(src, dst, 12345, 8080).unwrap();
+            let (job, _rx) = VisaRequestJob::new(node, packet, asm.journal.mark.read());
+            let (source, dest) = get_actors(&asm, &job).await.unwrap();
+            for (addr, actor) in [(src, source), (dst, dest)] {
+                let expected = (addr != none).then(|| addr.parse::<IpAddr>().unwrap());
+                assert_eq!(actor.and_then(|a| a.get_zpr_addr().copied()), expected);
+            }
+        }
+    }
+
     /// Flatten a request's outcome for comparison: deny code, allow marker, or error
     /// marker. The oracle test compares these byte-for-byte between the allowed and
     /// denied flows, so an internal error must NOT collapse into a deny.
@@ -2136,7 +2250,7 @@ mod tests {
     ) -> String {
         let requesting_node: IpAddr = requester.parse().unwrap();
         let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
-        match process_visa_request(asm, &job).await {
+        match process_visa_request(asm, &job, VISA_LIFETIMES).await {
             Ok(VisaDecision::Deny(code)) => format!("Deny({code:?})"),
             Ok(VisaDecision::Allow(..)) => "Allow".to_string(),
             Err(e) => format!("Err({e:?})"),
@@ -2255,7 +2369,7 @@ mod tests {
         let asm_task = asm.clone();
         let request = tokio::spawn(async move {
             let (job, _rx) = VisaRequestJob::new(n1, pkt, asm_task.journal.mark.read());
-            process_visa_request(asm_task, &job).await
+            process_visa_request(asm_task, &job, VISA_LIFETIMES).await
         });
         parked.notified().await;
         stamp(SystemTime::now() + Duration::from_secs(3600));
@@ -2299,7 +2413,7 @@ mod tests {
         let asm_task = asm.clone();
         let request = tokio::spawn(async move {
             let (job, _rx) = VisaRequestJob::new(n1, pkt, asm_task.journal.mark.read());
-            process_visa_request(asm_task, &job).await
+            process_visa_request(asm_task, &job, VISA_LIFETIMES).await
         });
 
         // Wait for the request to pass the early binding check and park at the
@@ -2422,7 +2536,7 @@ mod tests {
             asm.journal.mark.read(),
         );
         let floor = SystemTime::now() + config::MIN_VISA_LIFETIME;
-        match process_visa_request(asm, &job).await {
+        match process_visa_request(asm, &job, VISA_LIFETIMES).await {
             Ok(VisaDecision::Allow(visa, _)) => assert!(
                 visa.expires > floor,
                 "the visa must outlive MIN_VISA_LIFETIME, expires {:?}",
@@ -2477,7 +2591,7 @@ mod tests {
             binding_allowed_pkt(),
             asm.journal.mark.read(),
         );
-        match process_visa_request(asm.clone(), &job).await {
+        match process_visa_request(asm.clone(), &job, VISA_LIFETIMES).await {
             Ok(VisaDecision::Deny(_)) => {}
             Ok(VisaDecision::Allow(..)) => panic!("expected Deny, got Allow"),
             Err(e) => panic!("expected Deny, got Err({e:?})"),
@@ -2767,4 +2881,313 @@ mod expiry_spots {
     }
 
     } // verus!
+}
+
+/// Concrete answers of the request path. The verifier derives each one from the contracts alone, and `cargo test` checks
+/// the real code gives it: the verifier can't read `#[tokio::test]`, so the tests at the end run the async ones.
+#[cfg(test)]
+mod request_spots {
+    use super::tests::build_binding_test_asm;
+    use super::*;
+    use crate::test_helpers::make_policy_with_com_conditions;
+    use libeval::route::RouteKind;
+    use vstd::pervasive::runtime_assert;
+    use zpr::vsapi_types::{DockPepType, EndpointT};
+
+    /// The node where the client of [build_binding_test_asm] docks.
+    const NODE: &str = "fd5a:5052:3000::1";
+
+    /// The node between those of the client and the server.
+    fn relay() -> IpAddr {
+        "fd5a:5052:3000::3".parse().unwrap()
+    }
+
+    verus! {
+
+    // TRUSTED: test fixture; its policy allows only the packets of `opening_to(8080)`, which no contract says.
+    #[verifier::external_body]
+    async fn service() -> Arc<Assembly> {
+        let asm = build_binding_test_asm().await;
+        asm.topo_mgr.set_transit_nodes(&[relay()]);
+        // For the example where the server is not known, but may be authenticating.
+        asm.actor_mgr.register_aaa("fd5a:5052:4000::b".parse().unwrap(), relay(), anon_expiration());
+        asm
+    }
+
+    // TRUSTED: test fixture; it fills in the fields its contract states. Port `port` of the server, over TCP.
+    #[verifier::external_body]
+    fn opening_to(asm: &Assembly, port: u16) -> (job: VisaRequestJob)
+        ensures
+            protocol(job.packet_desc) == libeval::eval::TCP,
+            dest_port(job.packet_desc) == port,
+            job.packet_desc.comm_flags is BiDirectional,
+            opening(job.packet_desc),
+    {
+        let mut packet = PacketDesc::new_tcp("fd5a:5052:4000::a", "fd5a:5052:4000::b", 12345, port).unwrap();
+        packet.opening = true;
+        VisaRequestJob::new(NODE.parse().unwrap(), packet, asm.journal.mark.read()).0
+    }
+
+    // TRUSTED: test fixture; the actors of `opening_to`, taken as they are.
+    #[verifier::external_body]
+    async fn ends(asm: &Arc<Assembly>, job: &VisaRequestJob) -> (Judged, Judged) {
+        let (source, dest) = get_actors(asm, job).await.unwrap();
+        (
+            Judged { actor: source.unwrap(), known_until: None },
+            Judged { actor: dest.unwrap(), known_until: None },
+        )
+    }
+
+    // TRUSTED: test fixture; a policy without communication rules.
+    #[verifier::external_body]
+    fn no_rules() -> (policy: Arc<Policy>)
+        ensures policy_rules(*policy).len() == 0,
+    {
+        Arc::new(Policy::new_empty())
+    }
+
+    // TRUSTED: test fixture; a policy with one rule, which has no conditions.
+    #[verifier::external_body]
+    fn one_rule() -> (policy: Policy)
+        ensures policy_rules(policy).len() == 1,
+    {
+        make_policy_with_com_conditions(&[], &[])
+    }
+
+    // TRUSTED: test fixture; from the client's node to the server's, through `relay()`.
+    #[verifier::external_body]
+    fn some_route() -> Route {
+        Route { kind: RouteKind::Multihop, links: vec!["link-13".into(), "link-23".into()], cost: 2 }
+    }
+
+    // TRUSTED: test fixture; `hours` hours, of which no contract says how long they are.
+    #[verifier::external_body]
+    fn hours(hours: u32) -> Duration {
+        Duration::from_secs(u64::from(hours) * 3600)
+    }
+
+    /// A hit of the first rule.
+    fn first_rule(direction: Direction) -> (hits: Vec<Hit>)
+        ensures hits@.len() == 1, hits@[0].match_idx == 0, hits@[0].direction == direction, hits@[0].route is None,
+    {
+        vec![Hit { match_idx: 0, direction, signal: None, route_predicate: None, route: None }]
+    }
+
+    /// The visa for a packet that opens a TCP connection lets the client reach the server's port, from any port.
+    proof fn lemma_visa_of_opening(visa: Visa, packet: PacketDesc, asked_by: IpAddr, lifetimes: VisaLifetimes)
+        requires rightly_issued(visa, packet, asked_by, lifetimes), opening(packet),
+        ensures grants_packet(visa, packet, Direction::Forward),
+    {
+    }
+
+    /// pdd_spot: a visa for a connection to port 8080 is for the client to reach port 8080. Tells if a visa was issued.
+    async fn spot_visa_is_for_the_port_asked() -> bool {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let lifetimes = VisaLifetimes { min: hours(0), max: hours(24) };
+        match process_visa_request(asm, &job, lifetimes).await {
+            Ok(VisaDecision::Allow(visa, _)) => {
+                proof { lemma_visa_of_opening(visa, job.packet_desc, job.requesting_node, lifetimes); }
+                match visa.dock_pep {
+                    Some(dock) => match dock.pep {
+                        DockPepType::TCP(ports) => {
+                            runtime_assert(ports.source_port == 0);
+                            runtime_assert(ports.dest_port == 8080);
+                            runtime_assert(matches!(ports.endpoint, EndpointT::Client));
+                            true
+                        },
+                        _ => { runtime_assert(false); false },
+                    },
+                    None => false,
+                }
+            },
+            _ => false,
+        }
+    }
+
+    /// pdd_refute: the visa isn't for every port of the server.
+    #[cfg(pdd_refute = "visa_for_every_port")]
+    async fn refute_visa_for_every_port() {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let lifetimes = VisaLifetimes { min: hours(0), max: hours(24) };
+        if let Ok(VisaDecision::Allow(visa, _)) = process_visa_request(asm, &job, lifetimes).await {
+            proof { lemma_visa_of_opening(visa, job.packet_desc, job.requesting_node, lifetimes); }
+            if let Some(dock) = visa.dock_pep {
+                if let DockPepType::TCP(ports) = dock.pep {
+                    runtime_assert(ports.dest_port == 0); // must fail: visa_for_every_port
+                }
+            }
+        }
+    }
+
+    /// pdd_spot: a policy without rules allows nothing.
+    async fn spot_no_rule_allows_nothing() {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let (src, dst) = ends(&asm, &job).await;
+        let (from, to) = (*job.packet_desc.source_addr(), *job.packet_desc.dest_addr());
+        let policy = no_rules();
+        let outcome = evaluate_against_policy(&asm, &src.actor, &dst.actor, &from, &to, &job.packet_desc, &policy);
+        runtime_assert(!matches!(outcome, Ok(PolicyOutcome::Allow { .. })));
+    }
+
+    /// pdd_refute: the policy of [service], which allows port 8080, doesn't deny it.
+    #[cfg(pdd_refute = "allowed_port_is_denied")]
+    async fn refute_allowed_port_is_denied() {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let (src, dst) = ends(&asm, &job).await;
+        let (from, to) = (*job.packet_desc.source_addr(), *job.packet_desc.dest_addr());
+        let policy = current_policy(&asm);
+        let outcome = evaluate_against_policy(&asm, &src.actor, &dst.actor, &from, &to, &job.packet_desc, &policy);
+        runtime_assert(!matches!(outcome, Ok(PolicyOutcome::Allow { .. }))); // must fail: allowed_port_is_denied
+    }
+
+    /// The code [visa_from_allow] denies with, if it does, when a visa must live `min` hours and lives a day at most.
+    async fn denial(min: u32) -> (code: Option<DenyCode>)
+        ensures code matches Some(code) ==> code is NoReason,
+    {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let (src, dst) = ends(&asm, &job).await;
+        let hits = first_rule(Direction::Forward);
+        let lifetimes = VisaLifetimes { min: hours(min), max: hours(24) };
+        match visa_from_allow(asm, &job, 0, &hits, &one_rule(), Some(some_route()), &src, &dst, lifetimes).await {
+            Ok(VisaDecision::Deny(code)) => Some(code),
+            _ => None,
+        }
+    }
+
+    /// pdd_spot: a visa that can't live long enough is denied without a reason. Tells if it was denied.
+    async fn spot_too_short_a_life_is_denied() -> bool {
+        match denial(48).await {
+            Some(code) => { runtime_assert(matches!(code, DenyCode::NoReason)); true },
+            None => false,
+        }
+    }
+
+    /// pdd_refute: that denial doesn't say that no rule matched.
+    #[cfg(pdd_refute = "too_short_says_no_match")]
+    async fn refute_too_short_says_no_match() {
+        if let Some(code) = denial(48).await {
+            runtime_assert(matches!(code, DenyCode::NoMatch)); // must fail: too_short_says_no_match
+        }
+    }
+
+    /// Create a visa under policy version 3, installed as the 7th, with a path of three nodes, and make the copy of
+    /// `relay`, the one in the middle.
+    async fn created(relay: IpAddr) -> (result: Option<(VisaWithMetadata, Visa)>)
+        ensures result matches Some((made, copy)) ==> {
+            &&& made.metadata.policy_version == 3 && made.metadata.created_vinst == 7
+            &&& copy.issuer_id == made.visa.issuer_id
+            &&& copy.dock_pep == made.visa.dock_pep || copy.dock_pep is None
+        },
+    {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let hits = first_rule(Direction::Forward);
+        let expires = later(SystemTime::now(), hours(1));
+        let start = job.reading.start();
+        let (node, packet) = (&job.requesting_node, &job.packet_desc);
+        let mgr = visa_mgr(&asm);
+        match mgr.create_visa(&asm, node, packet, &hits[0], &some_route(), "", 3, 7, expires, start).await {
+            Ok(made) => match mgr.actualize_visa_for_target_node(made.visa.clone(), &relay).await {
+                Ok(copy) => Some((made, copy)),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        }
+    }
+
+    /// pdd_spot: a visa's record keeps the policy's version apart from its installation, and a copy keeps the visa's id.
+    /// Tells if a visa was created.
+    async fn spot_record_and_copy_match(relay: IpAddr) -> bool {
+        match created(relay).await {
+            Some((made, copy)) => {
+                runtime_assert(made.metadata.policy_version == 3);
+                runtime_assert(made.metadata.created_vinst == 7);
+                runtime_assert(copy.issuer_id == made.visa.issuer_id);
+                true
+            },
+            None => false,
+        }
+    }
+
+    /// pdd_refute: the record doesn't swap the two numbers.
+    #[cfg(pdd_refute = "record_swaps_versions")]
+    async fn refute_record_swaps_versions(relay: IpAddr) {
+        if let Some((made, _)) = created(relay).await {
+            runtime_assert(made.metadata.created_vinst == 3); // must fail: record_swaps_versions
+        }
+    }
+
+    /// pdd_refute: not every node's copy grants something: one that only forwards grants nothing.
+    #[cfg(pdd_refute = "every_copy_grants")]
+    async fn refute_every_copy_grants(relay: IpAddr) {
+        if let Some((_, copy)) = created(relay).await {
+            runtime_assert(copy.dock_pep.is_some()); // must fail: every_copy_grants
+        }
+    }
+
+    /// pdd_spot: with neither actor known, the request is denied: no two actors are made up.
+    async fn spot_two_unknown_actors_are_denied() {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        runtime_assert(resolve_actors_or_deny(&asm, &job, None, None).await.is_err());
+    }
+
+    /// pdd_refute: one unknown actor isn't always denied: it may be authenticating.
+    #[cfg(pdd_refute = "one_unknown_is_denied")]
+    async fn refute_one_unknown_is_denied() {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let (src, _) = ends(&asm, &job).await;
+        let resolved = resolve_actors_or_deny(&asm, &job, Some(src.actor), None).await;
+        runtime_assert(resolved.is_err()); // must fail: one_unknown_is_denied
+    }
+
+    /// pdd_spot: a hit without a route takes the default route.
+    #[test]
+    fn spot_default_route_is_taken() {
+        let hits = first_rule(Direction::Forward);
+        runtime_assert(route_for_allow(&hits, Some(some_route())).is_ok());
+    }
+
+    /// pdd_refute: without any route there is an error.
+    #[cfg(pdd_refute = "route_from_nowhere")]
+    #[test]
+    fn refute_route_from_nowhere() {
+        let hits = first_rule(Direction::Forward);
+        runtime_assert(route_for_allow(&hits, None).is_ok()); // must fail: route_from_nowhere
+    }
+
+    } // verus!
+
+    // Each also checks that the example reached its assertions.
+
+    #[tokio::test]
+    async fn run_spot_visa_is_for_the_port_asked() {
+        assert!(spot_visa_is_for_the_port_asked().await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_no_rule_allows_nothing() {
+        spot_no_rule_allows_nothing().await;
+    }
+
+    #[tokio::test]
+    async fn run_spot_too_short_a_life_is_denied() {
+        assert!(spot_too_short_a_life_is_denied().await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_record_and_copy_match() {
+        assert!(spot_record_and_copy_match(relay()).await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_two_unknown_actors_are_denied() {
+        spot_two_unknown_actors_are_denied().await;
+    }
 }

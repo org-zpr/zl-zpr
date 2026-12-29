@@ -3,21 +3,25 @@
 //!
 //! Each spec of outside code is an assumption, so it has a `// TRUSTED: <why>` comment directly above it. Specs of the
 //! types `libeval` uses too (packets, hits, addresses, times) are in its own spec module.
+use crate::assembly::Assembly;
 use crate::db::VisaMetadata;
 use crate::error::ServiceError;
-use crate::visareq_worker::Judged;
+use crate::journal::mark::Reading;
+use crate::visa_mgr::VisaMgr;
+use crate::visareq_worker::{Judged, VisaLifetimes};
+use libeval::actor::Actor;
 use libeval::attribute::{Attribute, key};
 use libeval::compolicy::CPolicy;
 use libeval::eval_result::{Direction, Hit};
-use libeval::verus_specs::{
-    attr_expires, attrs, authentication_keys, cond_keys, dest_port, instant, protocol, source_port,
-};
+use libeval::policy::Policy;
+use libeval::route::Route;
+use libeval::verus_specs::*;
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 use vstd::prelude::*;
 use zpr::vsapi_types::{
-    CommFlag, Constraints, DockPep, DockPepType, EndpointT, FwdPep, IcmpPep, KeySet, PacketDesc,
-    TcpUdpPep, Visa, VisaType,
+    CommFlag, Constraints, DenyCode, DockPep, DockPepType, EndpointT, FwdPep, IcmpPep, KeySet,
+    PacketDesc, TcpUdpPep, Visa, VisaType,
 };
 
 verus! {
@@ -75,6 +79,31 @@ pub struct ExConstraints(Constraints);
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExServiceError(ServiceError);
+
+// TRUSTED: opaque; the service's shared state, which the proofs only pass on.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExAssembly(Assembly);
+
+// TRUSTED: opaque; the proofs only pass it on.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExVisaMgr(VisaMgr);
+
+// TRUSTED: opaque; the proofs only pass on the number it holds.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExReading(Reading);
+
+// TRUSTED: opaque; the proofs never use the channel.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::reject_recursive_types(T)]
+pub struct ExSender<T>(tokio::sync::oneshot::Sender<T>);
+
+// TRUSTED: mirrors the Rust definition, which the compiler checks variant by variant.
+#[verifier::external_type_specification]
+pub struct ExDenyCode(DenyCode);
 
 // ---- Outside functions ----
 
@@ -177,5 +206,161 @@ pub open spec fn is_soonest_limit(expiry: int, latest: int, src: Judged, dst: Ju
     &&& is_limit(expiry, latest, src, dst, rule, dir)
     &&& forall|time: int| #[trigger] is_limit(time, latest, src, dst, rule, dir) ==> expiry <= time
 }
+
+// ---- What a request reads ----
+//
+// Each of these says that the running service read this, not when: a proof can't tell a fresh reading from an old one.
+
+/// The actor store had `actor` at the address.
+pub uninterp spec fn stored_at(addr: IpAddr, actor: Actor) -> bool;
+
+/// `actor` was made up for an endpoint that is not authenticated yet and reaches an authentication service from `addr`.
+pub uninterp spec fn made_up(addr: IpAddr, actor: Actor) -> bool;
+
+/// `judged` is `actor` as the freshness of its attributes allows; an actor that is not `stored` is taken as it is.
+pub uninterp spec fn judged_as(actor: Actor, stored: bool, judged: Judged) -> bool;
+
+/// The actor, at this address, docked at `node`.
+pub uninterp spec fn docked_at(actor: Actor, addr: IpAddr, node: IpAddr) -> bool;
+
+/// The router gave `route` as the best one between the two nodes.
+pub uninterp spec fn connects(route: Route, from: IpAddr, to: IpAddr) -> bool;
+
+/// The policy was the one in force.
+pub uninterp spec fn in_force(policy: Policy) -> bool;
+
+/// The visa's route was up after it was stored, and no revocation since `generation` may have missed it.
+pub uninterp spec fn passed_commit_checks(visa_id: u64, generation: u64) -> bool;
+
+// ---- When a visa may be issued ----
+
+/// At a reading of the clock, `hits` are exactly the rules that allow the packet, there is one, and no rule denies it.
+pub open spec fn allowed_by(hits: Seq<Hit>, src: Actor, dst: Actor, packet: PacketDesc, policy: Policy) -> bool {
+    &&& hits.len() > 0
+    &&& exists|now: int| #[trigger] clock_read(now) && {
+        &&& all_matches(policy_rules(policy), false, attrs(src), attrs(dst), packet, vouched_sources(policy), now).len() == 0
+        &&& hits_report(hits, policy_rules(policy),
+                all_matches(policy_rules(policy), true, attrs(src), attrs(dst), packet, vouched_sources(policy), now))
+    }
+    // A packet that opens a TCP connection is never allowed as a reply.
+    &&& opening(packet) ==> hits[0].direction is Forward
+}
+
+/// At a reading of the clock, a rule denies the packet.
+pub open spec fn denied_by_rule(src: Actor, dst: Actor, packet: PacketDesc, policy: Policy) -> bool {
+    exists|now: int| #[trigger] clock_read(now)
+        && all_matches(policy_rules(policy), false, attrs(src), attrs(dst), packet, vouched_sources(policy), now).len() > 0
+}
+
+/// The packet is of a protocol that policy can't allow, or at a reading of the clock no rule matches it.
+pub open spec fn matched_by_no_rule(src: Actor, dst: Actor, packet: PacketDesc, policy: Policy) -> bool {
+    ||| !supported(protocol(packet))
+    ||| policy_rules(policy).len() == 0
+    ||| exists|now: int| #[trigger] clock_read(now) && {
+        &&& all_matches(policy_rules(policy), false, attrs(src), attrs(dst), packet, vouched_sources(policy), now).len() == 0
+        &&& all_matches(policy_rules(policy), true, attrs(src), attrs(dst), packet, vouched_sources(policy), now).len() == 0
+    }
+}
+
+/// The visa grants the packet, in direction `dir`, between its two addresses and no more than [granted_ports] says; or
+/// nothing at all, as the copy of a node that only forwards.
+pub open spec fn grants_packet(visa: Visa, packet: PacketDesc, dir: Direction) -> bool {
+    visa.dock_pep matches Some(dock) ==> {
+        &&& pep_grants(dock.pep, packet, dir)
+        &&& dock.source_addr == packet.five_tuple.source_addr
+        &&& dock.dest_addr == packet.five_tuple.dest_addr
+    }
+}
+
+/// `expiry` is the soonest limit ([is_soonest_limit]) of a visa granted for `hit` at a reading of the clock.
+pub open spec fn is_expiry(expiry: int, hit: Hit, src: Judged, dst: Judged, policy: Policy, lifetimes: VisaLifetimes) -> bool {
+    &&& hit.match_idx < policy_rules(policy).len()
+    &&& exists|now: int| #[trigger] clock_read(now) && is_soonest_limit(
+        expiry, now + nanos(lifetimes.max), src, dst, policy_rules(policy)[hit.match_idx as int], hit.direction,
+    )
+}
+
+/// The visa grants what `hit` allows and no more. It ends at the soonest limit, and at a reading of the clock it had at
+/// least the minimum lifetime left.
+pub open spec fn grants_hit(
+    visa: Visa, packet: PacketDesc, hit: Hit, src: Judged, dst: Judged, policy: Policy, lifetimes: VisaLifetimes,
+) -> bool {
+    &&& grants_packet(visa, packet, hit.direction)
+    &&& is_expiry(instant(visa.expires), hit, src, dst, policy, lifetimes)
+    &&& exists|now: int| #[trigger] clock_read(now) && now + nanos(lifetimes.min) <= instant(visa.expires)
+}
+
+/// A visa for `hit` would have had less than the minimum lifetime left, at a reading of the clock.
+pub open spec fn lives_too_short(hit: Hit, src: Judged, dst: Judged, policy: Policy, lifetimes: VisaLifetimes) -> bool {
+    exists|expiry: int, now: int| #[trigger] is_expiry(expiry, hit, src, dst, policy, lifetimes)
+        && #[trigger] clock_read(now) && expiry < now + nanos(lifetimes.min)
+}
+
+/// `judged` is the actor at the address: the one the store has, or one made up for an endpoint not authenticated yet.
+pub open spec fn is_actor_at(addr: IpAddr, stored: bool, judged: Judged) -> bool {
+    exists|actor: Actor| #[trigger] judged_as(actor, stored, judged)
+        && if stored { stored_at(addr, actor) } else { made_up(addr, actor) }
+}
+
+/// The visa answers the request as it must: some policy in force allows the packet between the actors at its two
+/// addresses, the visa grants just what the first matching rule allows, and one of the two docks at the node that asked.
+pub open spec fn rightly_issued(visa: Visa, packet: PacketDesc, asked_by: IpAddr, lifetimes: VisaLifetimes) -> bool {
+    let (from, to) = (packet.five_tuple.source_addr, packet.five_tuple.dest_addr);
+    exists|src: Judged, dst: Judged, src_stored: bool, dst_stored: bool, policy: Policy, hits: Seq<Hit>| {
+        // The actors: those the store has at the packet's addresses. At most one is made up.
+        &&& src_stored || dst_stored
+        &&& #[trigger] is_actor_at(from, src_stored, src)
+        &&& #[trigger] is_actor_at(to, dst_stored, dst)
+        // The decision.
+        &&& in_force(policy)
+        &&& #[trigger] allowed_by(hits, src.actor, dst.actor, packet, policy)
+        // What the visa grants, and for how long.
+        &&& grants_hit(visa, packet, hits[0], src, dst, policy, lifetimes)
+        // Who asked.
+        &&& docks(src.actor, asked_by) || docks(dst.actor, asked_by)
+    }
+}
+
+/// The actor docked at `node`.
+pub open spec fn docks(actor: Actor, node: IpAddr) -> bool {
+    exists|addr: IpAddr| #[trigger] docked_at(actor, addr, node)
+}
+
+// ---- Outside functions of the request path ----
+
+// TRUSTED: compares the two addresses.
+pub assume_specification[ <IpAddr as PartialEq>::eq ](a: &IpAddr, b: &IpAddr) -> (same: bool)
+    ensures same == (*a == *b);
+
+// TRUSTED: returns a field.
+pub assume_specification[ PacketDesc::source_addr ](packet: &PacketDesc) -> (addr: &IpAddr)
+    ensures *addr == packet.five_tuple.source_addr;
+
+// TRUSTED: returns a field.
+pub assume_specification[ PacketDesc::dest_addr ](packet: &PacketDesc) -> (addr: &IpAddr)
+    ensures *addr == packet.five_tuple.dest_addr;
+
+// TRUSTED: returns a cached address. Nothing is assumed about it.
+pub assume_specification[ Actor::get_zpr_addr ](actor: &Actor) -> Option<&IpAddr>;
+
+// TRUSTED: returns a field; no contract mentions it.
+pub assume_specification[ Policy::get_version ](policy: &Policy) -> Option<u64>;
+
+// TRUSTED: returns a field; no contract mentions it.
+pub assume_specification[ Policy::vinst ](policy: &Policy) -> u64;
+
+// TRUSTED: looks up a rule's text, which no contract mentions.
+pub assume_specification[ Policy::get_cpol_source ](policy: &Policy, idx: usize) -> Option<&str>;
+
+// TRUSTED: returns a field; no contract mentions it.
+pub assume_specification[ Reading::start ](reading: &Reading) -> u64;
+
+// TRUSTED: a derived clone.
+pub assume_specification[ <Route as Clone>::clone ](route: &Route) -> (copy: Route)
+    ensures copy == *route;
+
+// TRUSTED: a derived clone.
+pub assume_specification[ <Visa as Clone>::clone ](visa: &Visa) -> (copy: Visa)
+    ensures copy == *visa;
 
 } // verus!
