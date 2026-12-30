@@ -2,7 +2,7 @@ src/attr_refresh.rs: #[verifier::external_body] fn freshness(asm: &Assembly) -> 
 src/attr_refresh.rs: #[verifier::external_body] pub(crate) fn credential(asm: &Assembly, source: &str) -> (borne: bool)
 src/attr_refresh.rs: #[verifier::external_body] pub(crate) fn current(asm: &Assembly, actor: &Actor) -> (needed: Current)
 src/attr_refresh.rs: #[verifier::external_body] pub(crate) fn never_looked_up(asm: &Assembly, addr: &IpAddr) -> (own: bool)
-src/freshness.rs: #[verifier::external_body] fn attributes_of(actor: &Actor) -> (held: Vec<Attribute>)
+src/freshness.rs: #[verifier::external_body] fn attributes_of(actor: &Actor) -> (held: Vec<&Attribute>)
 src/freshness.rs: #[verifier::external_body] fn expired_copy(attr: &Attribute) -> (copy: Attribute)
 src/freshness.rs: broadcast use {group_hash_axioms, group_laws_eq, axiom_address_is_key, axiom_identity_is_key, lemma_text_keys, lemma_identity_keys, lemma_no_entries};
 src/journal/mark.rs: #[verifier::external_body] fn names_actor(actors: &HashSet<IpAddr>, addr: &IpAddr) -> (named: bool)
