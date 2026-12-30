@@ -52,13 +52,22 @@ use tracing::{debug, warn};
 use crate::assembly::Assembly;
 use crate::config::ATTRIBUTE_REFRESH_AHEAD;
 use crate::connection_control::actor_session;
-use crate::freshness::{Current, Enrichment, Identity, PAST_VALIDITY, UNDECLARED_CREDENTIALS};
+#[cfg(verus_only)]
+use crate::freshness::State;
+use crate::freshness::{
+    Current, Enrichment, Freshness, Identity, PAST_VALIDITY, UNDECLARED_CREDENTIALS, lists,
+};
 use crate::journal::{self, Outcome, Refresh, Requester};
 use crate::logging::targets::VREQ;
 use crate::policy_mgr::PolicySnapshot;
 use crate::trusted_services::{
     TrustedServiceInterface, anchor_identities, enrich, is_anchor, is_credential_borne,
 };
+#[cfg(verus_only)]
+use crate::verus_specs::*;
+#[cfg(verus_only)]
+use libeval::verus_specs::*;
+use vstd::prelude::*;
 
 /// How often the refresher reads every actor for refreshes due ahead of
 /// expiry and for unknown actors nobody nudged.
@@ -123,25 +132,39 @@ impl Refresher {
     }
 }
 
+verus! {
+
 /// Whether the actor at `addr` is never looked up from a trusted service, so
 /// freshness, the unknown check and change deadlines do not apply to it: the
 /// visa service's own actor, which it authenticates itself. (A fabricated
 /// AAA actor is never stored, so nothing that reads stored actors reaches it;
 /// the visa path exempts it by that.)
-pub(crate) fn never_looked_up(asm: &Assembly, addr: &IpAddr) -> bool {
+// TRUSTED: compares the address with the configured one; the contract only names the answer.
+#[verifier::external_body]
+pub(crate) fn never_looked_up(asm: &Assembly, addr: &IpAddr) -> (own: bool)
+    ensures own ==> own_address(*addr),
+{
     *addr == asm.config.get_vs_addr()
 }
 
 /// Whether `source` is a credential-borne trusted service the current
 /// policy declares (OIDC): one whose claims arrive with a login.
-pub(crate) fn credential(asm: &Assembly, source: &str) -> bool {
+// TRUSTED: asks the manager of the trusted services; the contract only names the answer.
+#[verifier::external_body]
+pub(crate) fn credential(asm: &Assembly, source: &str) -> (borne: bool)
+    ensures login_borne(source@, borne),
+{
     asm.ts_mgr.source_is_queryable(source) == Some(false)
 }
 
 /// What an enrichment of `actor` must have used to make it fresh now
 /// ([crate::freshness::Current]), under the published policy and trusted
 /// services ([current_of]).
-pub(crate) fn current(asm: &Assembly, actor: &Actor) -> Current {
+// TRUSTED: reads the policy in force and its trusted services; the contract only names what was read.
+#[verifier::external_body]
+pub(crate) fn current(asm: &Assembly, actor: &Actor) -> (needed: Current)
+    ensures needs(*actor, needed),
+{
     current_of(
         &asm.policy_mgr.get_current(),
         asm.ts_mgr.queryable_sources(),
@@ -149,6 +172,95 @@ pub(crate) fn current(asm: &Assembly, actor: &Actor) -> Current {
         actor,
     )
 }
+
+/// Whether `actor` is fresh at `now` ([crate::freshness]), and if so until
+/// when its freshness bounds a visa granted on it: the one predicate of an
+/// actor's freshness, which the visa path, the refresher, the settling of a
+/// deadline and a deadline's plan all ask, here or through [is_fresh]. An
+/// actor never looked up ([never_looked_up]) is fresh with no bound, as is
+/// every actor while no queryable service is declared; one without an
+/// address is not fresh.
+pub(crate) fn known(
+    asm: &Assembly,
+    actor: &Actor,
+    now: SystemTime,
+) -> (result: Result<Option<SystemTime>, &'static str>)
+    ensures
+        // The actor is known only if it is fresh, and until that ends.
+        result matches Ok(until) ==> known_fresh(*actor, instant(now), until),
+{
+    known_against(asm, actor, now, |actor: &Actor| -> (needed: Current)
+        ensures needs(*actor, needed),
+    { current(asm, actor) })
+}
+
+/// The body of [known], [known_without] and [known_under]: the predicate
+/// asked of the enrichment held for `actor` with what `current` says it must
+/// have used. An actor never looked up ([never_looked_up]) is fresh with no
+/// bound; one without an address is not fresh.
+fn known_against(
+    asm: &Assembly,
+    actor: &Actor,
+    now: SystemTime,
+    current: impl FnOnce(&Actor) -> Current,
+) -> (result: Result<Option<SystemTime>, &'static str>)
+    requires current.requires((actor,)),
+    ensures
+        // The actor is known only if it is never looked up, or the enrichment held for it makes it fresh by what `current` says.
+        result matches Ok(until) ==> cached_addr(*actor) matches Some(addr) && {
+            ||| own_address(addr) && until is None
+            ||| exists|state: State, needed: Current| #[trigger] freshness_was(state) && #[trigger] current.ensures((actor,), needed)
+                    && is_fresh_until(state, addr, needed, instant(now), until)
+        },
+{
+    let Some(addr) = actor.get_zpr_addr() else {
+        return Err("the actor has no address");
+    };
+    if never_looked_up(asm, addr) {
+        return Ok(None);
+    }
+    let needed = current(actor);
+    freshness(asm).known(addr, &needed, now)
+}
+
+/// `actor` as every decision judges its claims from a credential-borne
+/// service: those that are not fresh marked expired
+/// ([crate::freshness::Freshness::judged]). The visa path, the deadline,
+/// every recheck of a live visa and the install judge an actor's claims
+/// through this, after the actor passed the one predicate ([known]).
+pub(crate) fn judged(asm: &Assembly, actor: &Actor) -> (judged: Actor)
+    ensures
+        // Claims that are not fresh are marked expired, and nothing else differs.
+        claims_judged(judged, *actor),
+{
+    judged_renewing(asm, actor, &[])
+}
+
+/// [judged] for an actor an operation is about to write, whose claims from
+/// the credential-borne services `renewed` it validated itself
+/// ([crate::freshness::Enrichment::credentials]): those are fresh as of its
+/// position, which the state does not hold yet; the claims it carries over
+/// are judged at their held validation.
+pub(crate) fn judged_renewing(asm: &Assembly, actor: &Actor, renewed: &[String]) -> (judged: Actor)
+    ensures
+        // With no service renewed, claims that are not fresh are marked expired, and nothing else differs.
+        renewed@.len() == 0 ==> claims_judged(judged, *actor),
+{
+    freshness(asm).judged(actor, |source: &str| -> (borne: bool)
+        ensures
+            borne ==> login_borne(source@, true),
+            !borne && renewed@.len() == 0 ==> login_borne(source@, false),
+    { credential(asm, source) && !lists(renewed, source) })
+}
+
+/// The service's freshness state.
+// TRUSTED: returns a field.
+#[verifier::external_body]
+fn freshness(asm: &Assembly) -> &Freshness {
+    &asm.freshness
+}
+
+} // verus!
 
 /// [current] under the policy and trusted services of `snapshot`, read
 /// together: what an install's candidate makes an enrichment of `actor`
@@ -214,21 +326,6 @@ fn identity_claims<'a>(
         })
 }
 
-/// Whether `actor` is fresh at `now` ([crate::freshness]), and if so until
-/// when its freshness bounds a visa granted on it: the one predicate of an
-/// actor's freshness, which the visa path, the refresher, the settling of a
-/// deadline and a deadline's plan all ask, here or through [is_fresh]. An
-/// actor never looked up ([never_looked_up]) is fresh with no bound, as is
-/// every actor while no queryable service is declared; one without an
-/// address is not fresh.
-pub(crate) fn known(
-    asm: &Assembly,
-    actor: &Actor,
-    now: SystemTime,
-) -> Result<Option<SystemTime>, &'static str> {
-    known_without(asm, actor, now, &[])
-}
-
 /// [known], with the queryable services in `dropped` left out of what the
 /// enrichment must have used ([Current::queryable]); identities and
 /// credential-borne services are as [current] reads them.
@@ -259,25 +356,6 @@ pub(crate) fn known_under(
     known_against(asm, actor, now, |actor| current_under(snapshot, actor))
 }
 
-/// The body of [known], [known_without] and [known_under]: the predicate
-/// asked of the enrichment held for `actor` with what `current` says it must
-/// have used. An actor never looked up ([never_looked_up]) is fresh with no
-/// bound; one without an address is not fresh.
-fn known_against(
-    asm: &Assembly,
-    actor: &Actor,
-    now: SystemTime,
-    current: impl FnOnce(&Actor) -> Current,
-) -> Result<Option<SystemTime>, &'static str> {
-    let Some(addr) = actor.get_zpr_addr() else {
-        return Err("the actor has no address");
-    };
-    if never_looked_up(asm, addr) {
-        return Ok(None);
-    }
-    asm.freshness.known(addr, &current(actor), now)
-}
-
 /// Whether `actor` is fresh at `now` ([known]).
 pub(crate) fn is_fresh(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool {
     known(asm, actor, now).is_ok()
@@ -299,15 +377,6 @@ pub(crate) fn is_fresh_without(
     known_without(asm, actor, now, dropped).is_ok()
 }
 
-/// `actor` as every decision judges its claims from a credential-borne
-/// service: those that are not fresh marked expired
-/// ([crate::freshness::Freshness::judged]). The visa path, the deadline,
-/// every recheck of a live visa and the install judge an actor's claims
-/// through this, after the actor passed the one predicate ([known]).
-pub(crate) fn judged(asm: &Assembly, actor: &Actor) -> Actor {
-    judged_renewing(asm, actor, &[])
-}
-
 /// [judged] for an install, which invalidates what actors hold from the
 /// credential-borne services in `invalidated` (those its candidate rebuilds)
 /// at its own position, which the state does not hold yet: their claims are
@@ -315,17 +384,6 @@ pub(crate) fn judged(asm: &Assembly, actor: &Actor) -> Actor {
 pub(crate) fn judged_invalidating(asm: &Assembly, actor: &Actor, invalidated: &[String]) -> Actor {
     crate::freshness::expired(&judged(asm, actor), |source| {
         invalidated.iter().any(|own| own == source)
-    })
-}
-
-/// [judged] for an actor an operation is about to write, whose claims from
-/// the credential-borne services `renewed` it validated itself
-/// ([crate::freshness::Enrichment::credentials]): those are fresh as of its
-/// position, which the state does not hold yet; the claims it carries over
-/// are judged at their held validation.
-pub(crate) fn judged_renewing(asm: &Assembly, actor: &Actor, renewed: &[String]) -> Actor {
-    asm.freshness.judged(actor, |source| {
-        credential(asm, source) && !renewed.iter().any(|own| own == source)
     })
 }
 

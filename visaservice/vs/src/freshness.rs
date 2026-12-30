@@ -90,6 +90,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libeval::actor::Actor;
 use libeval::attribute::Attribute;
+use vstd::prelude::*;
+
+#[cfg(verus_only)]
+use crate::verus_specs::*;
+#[cfg(verus_only)]
+use libeval::verus_specs::*;
+#[cfg(verus_only)]
+use vstd::{laws_eq::group_laws_eq, std_specs::hash::*};
 
 /// How long after an invalidation an actor it made unknown may stay so
 /// before the visas that rely on it are judged with it unknown
@@ -100,6 +108,10 @@ pub const CHANGE_DEADLINE: Duration = Duration::from_secs(10);
 /// value)`: the visa service's own (`zpr`) or a credential-borne service.
 /// The same key and value from another issuer is another input.
 pub type Identity = (String, String, String);
+
+verus! {
+
+broadcast use {group_hash_axioms, group_laws_eq, axiom_address_is_key, axiom_identity_is_key, lemma_text_keys, lemma_identity_keys, lemma_no_entries};
 
 /// One enrichment of an actor: what every queryable trusted service the
 /// policy declares returned for it, asked by the lookup identities of its
@@ -129,56 +141,20 @@ pub struct Enrichment {
     pub vouched: Vec<(String, u64)>,
 }
 
-impl Enrichment {
-    /// For each credential-borne service, the position the claims this
-    /// enrichment used were validated at: its own position for those it
-    /// validated itself ([Self::credentials]), else as it read them
-    /// ([Self::vouched]).
-    fn validations(&self) -> Vec<(String, u64)> {
-        let mut validations: Vec<(String, u64)> = self
-            .vouched
-            .iter()
-            .filter(|(source, _)| !self.credentials.contains(source))
-            .cloned()
-            .chain(
-                self.credentials
-                    .iter()
-                    .map(|source| (source.clone(), self.fetched_at)),
-            )
-            .collect();
-        validations.sort_unstable();
-        validations
-    }
-}
-
 /// An actor's accepted enrichment, as [Freshness] keeps it.
 #[derive(Debug, Clone)]
-struct Stamp {
-    fetched_at: u64,
-    sources: Vec<String>,
-    identities: Vec<Identity>,
-    valid_until: Option<SystemTime>,
+pub struct Stamp {
+    pub fetched_at: u64,
+    pub sources: Vec<String>,
+    pub identities: Vec<Identity>,
+    pub valid_until: Option<SystemTime>,
     /// Per credential-borne service, the position the claims it used were
     /// validated at ([Enrichment::validations]).
-    validations: Vec<(String, u64)>,
+    pub validations: Vec<(String, u64)>,
     /// When it was made: the wall clock at its accept (or at the admission
     /// check of the operation carrying it). It paces the refresh of a
     /// short-lived answer ([Freshness::paced_until]).
-    made: SystemTime,
-}
-
-impl Stamp {
-    /// The stamp `enrichment` leaves once accepted.
-    fn of(enrichment: &Enrichment) -> Self {
-        Stamp {
-            fetched_at: enrichment.fetched_at,
-            sources: enrichment.sources.clone(),
-            identities: enrichment.identities.clone(),
-            valid_until: enrichment.valid_until,
-            validations: enrichment.validations(),
-            made: SystemTime::now(),
-        }
-    }
+    pub made: SystemTime,
 }
 
 /// What an enrichment must have used to make an actor fresh now, read from
@@ -209,9 +185,26 @@ pub const PAST_VALIDITY: &str = "the enrichment is past its validity; enrich aga
 pub const UNDECLARED_CREDENTIALS: &str = "the operation validated claims of a service the policy \
      does not declare as credential-borne; authenticate again";
 
+/// What a recorded change says may be different now.
+#[allow(dead_code)]
+pub ghost enum Input {
+    /// What the actor holds from the service.
+    Actor(IpAddr, Seq<char>),
+    /// What anyone holds from the service.
+    Service(Seq<char>),
+    /// What the service answers for the identity: the service, then the identity's key and value.
+    Identity(Seq<char>, Seq<char>, Seq<char>),
+}
+
+/// A recorded change, as the proofs keep it: what may be different, and the log position of the operation that said so.
+#[allow(dead_code)]
+pub ghost struct Change {
+    pub input: Input,
+    pub at: u64,
+}
+
 /// What [Freshness] holds, under its one lock.
-#[derive(Debug, Default)]
-struct State {
+pub struct State {
     /// Per actor (by ZPR address), its accepted enrichment.
     stamps: HashMap<IpAddr, Stamp>,
     /// Per actor and credential-borne service, the position the claims it
@@ -228,7 +221,7 @@ struct State {
     /// naming that identity, while some held enrichment that can still be
     /// fresh may have begun before it ([Freshness::invalidate_identities]
     /// drops the rest).
-    identities: HashMap<(String, String, String), u64>,
+    identities: HashMap<Identity, u64>,
     /// The latest position of an entry dropped from `identities`: every
     /// identity counts as invalidated at it, so an enrichment that began
     /// before a dropped entry, in flight when it was dropped, is still not
@@ -236,38 +229,338 @@ struct State {
     identities_floor: u64,
     /// Per actor, the change deadline it is to be fresh by.
     deadlines: HashMap<IpAddr, SystemTime>,
+    /// Every change recorded, but those naming an actor that has left since. For the proofs only: it is erased from the
+    /// build.
+    changes: Ghost<Seq<Change>>,
+}
+
+/// Whether `text` is among `texts`.
+pub(crate) fn lists(texts: &[String], text: &str) -> (listed: bool)
+    ensures listed == has_text(texts@, text@),
+{
+    for i in 0..texts.len()
+        invariant forall|j: int| 0 <= j < i ==> #[trigger] texts@[j]@ != text@,
+    {
+        if texts[i].as_str() == text {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether both lists hold the same identities, in the same order.
+fn same_identities(a: &Vec<Identity>, b: &Vec<Identity>) -> (same: bool)
+    ensures same == (identity_texts(a@) == identity_texts(b@)),
+{
+    if a.len() != b.len() {
+        assert(identity_texts(a@).len() != identity_texts(b@).len());
+        return false;
+    }
+    for i in 0..a.len()
+        invariant
+            a@.len() == b@.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] identity_texts(a@)[j] == identity_texts(b@)[j],
+    {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 || a[i].2 != b[i].2 {
+            assert(identity_texts(a@)[i as int] != identity_texts(b@)[i as int]);
+            return false;
+        }
+    }
+    assert(identity_texts(a@) =~= identity_texts(b@));
+    true
+}
+
+/// The position held for `source`, if any.
+fn position(positions: &HashMap<String, u64>, source: &str) -> (at: Option<u64>)
+    requires hash_map_inv(positions),
+    ensures at == positions.deep_view().get(source@),
+{
+    let named = source.to_string();
+    match positions.get(&named) { Some(at) => Some(*at), None => None }
+}
+
+/// Hold the position `at` for `source`.
+fn set_position(positions: &mut HashMap<String, u64>, source: &str, at: u64)
+    requires hash_map_inv(old(positions)),
+    ensures
+        hash_map_inv(final(positions)),
+        final(positions).deep_view() == old(positions).deep_view().insert(source@, at),
+{
+    positions.insert(source.to_string(), at);
+}
+
+/// Make the position held for `source` at least `at`.
+fn raise_position(positions: &mut HashMap<String, u64>, source: &str, at: u64)
+    requires hash_map_inv(old(positions)),
+    ensures
+        hash_map_inv(final(positions)),
+        final(positions).deep_view() == old(positions).deep_view().insert(
+            source@, if position_in(*old(positions), source@) < at { at } else { position_in(*old(positions), source@) }),
+{
+    let held = match position(positions, source) { Some(held) => held, None => 0 };
+    set_position(positions, source, later_of(held, at));
+}
+
+/// The position `positions` holds for `source`, 0 if none.
+spec fn position_in(positions: HashMap<String, u64>, source: Seq<char>) -> u64 {
+    if positions.deep_view().contains_key(source) { positions.deep_view()[source] } else { 0 }
+}
+
+/// The position `held` holds for the actor and `source`, if any.
+spec fn position_of(held: HashMap<IpAddr, HashMap<String, u64>>, actor: IpAddr, source: Seq<char>) -> Option<u64> {
+    if held@.contains_key(actor) { held@[actor].deep_view().get(source) } else { None }
+}
+
+/// The same identities again.
+fn copy_identities(identities: &Vec<Identity>) -> (copy: Vec<Identity>)
+    ensures identity_texts(copy@) == identity_texts(identities@),
+{
+    let mut copy: Vec<Identity> = Vec::new();
+    for i in 0..identities.len()
+        invariant copy@.len() == i, identity_texts(copy@) =~= identity_texts(identities@.take(i as int)),
+    {
+        let id = &identities[i];
+        copy.push((id.0.clone(), id.1.clone(), id.2.clone()));
+        proof {
+            let seen = identities@.take(i as int);
+            assert(identities@.take(i + 1) =~= seen.push(identities@[i as int]));
+            assert(identity_texts(copy@) =~= identity_texts(seen).push(identity_texts(copy@)[i as int]));
+            assert(identity_texts(identities@.take(i + 1)) =~= identity_texts(seen).push(identity_texts(identities@)[i as int]));
+        }
+    }
+    proof { assert(identities@.take(identities@.len() as int) =~= identities@); }
+    copy
+}
+
+/// The later of two positions.
+fn later_of(a: u64, b: u64) -> (later: u64)
+    ensures later == if a < b { b } else { a },
+{
+    if a < b { b } else { a }
+}
+
+impl Enrichment {
+    /// For each credential-borne service, the position the claims this
+    /// enrichment used were validated at: its own position for those it
+    /// validated itself ([Self::credentials]), else as it read them
+    /// ([Self::vouched]).
+    fn validations(&self) -> (validations: Vec<(String, u64)>)
+        ensures
+            // A service is listed with a position exactly if the enrichment used its claims as validated there.
+            forall|source: Seq<char>, at: u64| #[trigger] listed_at(validations@, source, at) <==> used_claims(*self, source, at),
+    {
+        let mut validations: Vec<(String, u64)> = Vec::new();
+        for i in 0..self.credentials.len()
+            invariant
+                forall|source: Seq<char>, at: u64| #[trigger] listed_at(validations@, source, at)
+                    <==> at == self.fetched_at && has_text(self.credentials@.take(i as int), source),
+        {
+            let ghost was = validations@;
+            validations.push((self.credentials[i].clone(), self.fetched_at));
+            proof {
+                let now = validations@;
+                let seen = self.credentials@.take(i as int);
+                let more = self.credentials@.take(i + 1);
+                assert(more =~= seen.push(self.credentials@[i as int]));
+                assert forall|source: Seq<char>, at: u64| #[trigger] listed_at(now, source, at)
+                    <==> at == self.fetched_at && has_text(more, source) by {
+                    lemma_listed_push(was, now.last(), source, at);
+                    lemma_has_text_push(seen, more.last(), source);
+                    assert(listed_at(was, source, at) <==> at == self.fetched_at && has_text(seen, source));
+                }
+            }
+        }
+        proof { assert(self.credentials@.take(self.credentials@.len() as int) =~= self.credentials@); }
+        for i in 0..self.vouched.len()
+            invariant
+                forall|source: Seq<char>, at: u64| #[trigger] listed_at(validations@, source, at) <==> {
+                    ||| at == self.fetched_at && has_text(self.credentials@, source)
+                    ||| !has_text(self.credentials@, source) && listed_at(self.vouched@.take(i as int), source, at)
+                },
+        {
+            let ghost was = validations@;
+            let ghost seen = self.vouched@.take(i as int);
+            let own = lists(&self.credentials, self.vouched[i].0.as_str());
+            if !own {
+                validations.push((self.vouched[i].0.clone(), self.vouched[i].1));
+            }
+            proof {
+                let more = self.vouched@.take(i + 1);
+                assert(more =~= seen.push(self.vouched@[i as int]));
+                assert forall|source: Seq<char>, at: u64| #[trigger] listed_at(validations@, source, at) <==> {
+                    ||| at == self.fetched_at && has_text(self.credentials@, source)
+                    ||| !has_text(self.credentials@, source) && listed_at(more, source, at)
+                } by {
+                    lemma_listed_push(seen, more.last(), source, at);
+                    if !own { lemma_listed_push(was, validations@.last(), source, at); }
+                    assert(listed_at(was, source, at) <==> {
+                        ||| at == self.fetched_at && has_text(self.credentials@, source)
+                        ||| !has_text(self.credentials@, source) && listed_at(seen, source, at)
+                    });
+                }
+            }
+        }
+        proof { assert(self.vouched@.take(self.vouched@.len() as int) =~= self.vouched@); }
+        validations
+    }
+}
+
+impl Stamp {
+    /// The stamp `enrichment` leaves once accepted.
+    fn of(enrichment: &Enrichment) -> (stamp: Self)
+        ensures
+            // The stamp says what the enrichment used.
+            stamps_enrichment(stamp, *enrichment),
+    {
+        let sources = enrichment.sources.clone();
+        proof { assert(sources@ =~= enrichment.sources@); }
+        Stamp {
+            fetched_at: enrichment.fetched_at,
+            sources,
+            identities: copy_identities(&enrichment.identities),
+            valid_until: enrichment.valid_until,
+            validations: enrichment.validations(),
+            made: SystemTime::now(),
+        }
+    }
 }
 
 impl State {
+    /// The changes recorded, but those naming an actor that has left since.
+    pub closed spec fn recorded(self) -> Seq<Change> {
+        self.changes@
+    }
+
+    /// The enrichments held, by actor.
+    pub closed spec fn held(self) -> Map<IpAddr, Stamp> {
+        self.stamps@
+    }
+
+    /// The position the claims the actor holds from `source` were last validated at, if ever.
+    pub closed spec fn validated(self, actor: IpAddr, source: Seq<char>) -> Option<u64> {
+        position_of(self.claims, actor, source)
+    }
+
+    /// The latest change of an identity that is no longer remembered by itself: every identity counts as changed there.
+    pub closed spec fn floor(self) -> u64 {
+        self.identities_floor
+    }
+
+    /// The change is one of those recorded.
+    spec fn has(self, input: Input, at: u64) -> bool {
+        self.changes@.contains(Change { input, at })
+    }
+
+    /// The position up to which the state remembers changes of the input.
+    spec fn remembered(self, input: Input) -> u64 {
+        match input {
+            Input::Actor(actor, source) => match position_of(self.invalidated, actor, source) { Some(at) => at, None => 0 },
+            Input::Service(source) => position_in(self.sources, source),
+            Input::Identity(source, key, value) => if self.identities.deep_view().contains_key((source, key, value)) {
+                self.identities.deep_view()[(source, key, value)]
+            } else {
+                0
+            },
+        }
+    }
+
+    /// The maps are sound, no recorded change is later than what is remembered of its input, and every position
+    /// remembered is that of a recorded change.
+    pub closed spec fn inv(self) -> bool {
+        &&& hash_map_inv(&self.stamps) && hash_map_inv(&self.claims) && hash_map_inv(&self.invalidated)
+        &&& hash_map_inv(&self.sources) && hash_map_inv(&self.identities)
+        &&& forall|a: IpAddr| #[trigger] self.claims@.contains_key(a) ==> hash_map_inv(&self.claims@[a])
+        &&& forall|a: IpAddr| #[trigger] self.invalidated@.contains_key(a) ==> hash_map_inv(&self.invalidated@[a])
+        &&& forall|i: int| 0 <= i < self.changes@.len() ==> self.covers(#[trigger] self.changes@[i])
+        &&& forall|input: Input| #[trigger] self.remembered(input) > 0 ==> self.has(input, self.remembered(input))
+    }
+
+    /// The change is not later than what is remembered of its input; one of an identity may be under the floor instead.
+    spec fn covers(self, change: Change) -> bool {
+        change.at <= self.remembered(change.input) || (change.input is Identity && change.at <= self.identities_floor)
+    }
+
+    /// A state in which nothing was enriched or changed.
+    fn new() -> (state: State)
+        ensures
+            state.inv(),
+            // Nothing is held or recorded.
+            state.recorded() == Seq::<Change>::empty(),
+            state.held() == Map::<IpAddr, Stamp>::empty(),
+            state.floor() == 0,
+            forall|actor: IpAddr, source: Seq<char>| #[trigger] state.validated(actor, source) is None,
+    {
+        State {
+            stamps: HashMap::new(),
+            claims: HashMap::new(),
+            invalidated: HashMap::new(),
+            sources: HashMap::new(),
+            identities: HashMap::new(),
+            identities_floor: 0,
+            deadlines: HashMap::new(),
+            changes: Ghost(Seq::empty()),
+        }
+    }
+
     /// The position of the latest invalidation of what `actor` holds from
     /// `source`, by a change naming it or one naming the whole service; 0 if
     /// none.
-    fn invalidated_at(&self, actor: &IpAddr, source: &str) -> u64 {
-        self.invalidated
-            .get(actor)
-            .and_then(|sources| sources.get(source))
-            .copied()
-            .unwrap_or(0)
-            .max(self.sources.get(source).copied().unwrap_or(0))
+    fn invalidated_at(&self, actor: &IpAddr, source: &str) -> (at: u64)
+        requires self.inv(),
+        ensures
+            // No change that withdraws what the actor holds from the service is later.
+            stands(self.recorded(), *actor, source@, at),
+            // The position is that of such a change, or 0.
+            at > 0 ==> exists|i: int| 0 <= i < self.recorded().len() && (#[trigger] self.recorded()[i]).at == at
+                && withdraws(self.recorded()[i], *actor, source@),
+    {
+        let own = match self.invalidated.get(actor) {
+            Some(sources) => match position(sources, source) { Some(at) => at, None => 0 },
+            None => 0,
+        };
+        let all = match position(&self.sources, source) { Some(at) => at, None => 0 };
+        proof {
+            assert(own == self.remembered(Input::Actor(*actor, source@)));
+            assert(all == self.remembered(Input::Service(source@)));
+        }
+        later_of(own, all)
     }
 
     /// The position of the latest change notice naming the identity `(key,
     /// value)` at `source`; 0 if none.
-    fn identity_invalidated_at(&self, source: &str, key: &str, value: &str) -> u64 {
-        self.identities
-            .get(&(source.to_string(), key.to_string(), value.to_string()))
-            .copied()
-            .unwrap_or(0)
-            .max(self.identities_floor)
+    fn identity_invalidated_at(&self, source: &str, key: &str, value: &str) -> (at: u64)
+        requires self.inv(),
+        ensures
+            // No change of what the service answers for the identity is later.
+            forall|i: int| 0 <= i < self.recorded().len()
+                && (#[trigger] self.recorded()[i]).input == Input::Identity(source@, key@, value@) ==> self.recorded()[i].at <= at,
+            // The position is that of such a change, or the floor.
+            at > self.floor() ==> exists|i: int| 0 <= i < self.recorded().len() && (#[trigger] self.recorded()[i]).at == at
+                && self.recorded()[i].input == Input::Identity(source@, key@, value@),
+    {
+        let named = (source.to_string(), key.to_string(), value.to_string());
+        let own = match self.identities.get(&named) { Some(at) => *at, None => 0 };
+        proof { assert(own == self.remembered(Input::Identity(source@, key@, value@))); }
+        later_of(own, self.identities_floor)
     }
 
-    /// The position the claims `actor` holds from the credential-borne
-    /// `source` were last validated at, if ever.
-    fn validated_at(&self, actor: &IpAddr, source: &str) -> Option<u64> {
-        self.claims
-            .get(actor)
-            .and_then(|claims| claims.get(source))
-            .copied()
+    /// Whether the claims `actor` holds from the credential-borne `source`
+    /// are fresh ([Freshness::claims_are_fresh]).
+    fn claims_are_fresh(&self, actor: &IpAddr, source: &str) -> (fresh: bool)
+        requires self.inv(),
+        ensures
+            // The claims are fresh exactly if they were validated at or after every change that withdraws them.
+            fresh == claims_stand(*self, *actor, source@),
+    {
+        let validated = match self.claims.get(actor) {
+            Some(claims) => position(claims, source),
+            None => None,
+        };
+        proof { assert(validated == self.validated(*actor, source@)); }
+        match validated {
+            Some(validated) => validated >= self.invalidated_at(actor, source),
+            None => false,
+        }
     }
 
     /// The one predicate of freshness (module doc): whether `stamp`, an
@@ -276,52 +569,550 @@ impl State {
     /// validation of the copy it used (`Stamp::validations`), never at that
     /// of the claims the actor holds now. Its validity if so (`None` while no
     /// queryable service is declared), or why not.
-    fn check(
-        &self,
-        actor: &IpAddr,
-        stamp: &Stamp,
-        current: &Current,
-        now: SystemTime,
-    ) -> Result<Option<SystemTime>, &'static str> {
+    fn check(&self, actor: &IpAddr, stamp: &Stamp, current: &Current, now: SystemTime) -> (result: Result<Option<SystemTime>, &'static str>)
+        requires self.inv(),
+        ensures
+            // An enrichment makes its actor fresh only if no recorded change of anything it used is later than it, and it
+            // asked every service by the actor's identities and is still valid.
+            result is Ok ==> current.queryable@.len() == 0 || makes_fresh(*stamp, *actor, *current, self.recorded(), instant(now)),
+            // The end of its validity is the enrichment's own.
+            result matches Ok(until) ==> until == if current.queryable@.len() == 0 { None } else { stamp.valid_until },
+            // One is refused only if it doesn't make its actor fresh, or began before a change no longer remembered by itself.
+            result is Err ==> current.queryable@.len() > 0 && (
+                !makes_fresh(*stamp, *actor, *current, self.recorded(), instant(now)) || stamp.fetched_at < self.floor()),
+    {
         if current.queryable.is_empty() {
             return Ok(None);
         }
-        if !current
-            .queryable
-            .iter()
-            .all(|source| stamp.sources.contains(source))
+        for i in 0..current.queryable.len()
+            invariant current.queryable@.len() > 0, forall|j: int| 0 <= j < i ==> has_text(stamp.sources@, #[trigger] current.queryable@[j]@),
         {
-            return Err(NOT_DECLARED);
+            if !lists(&stamp.sources, current.queryable[i].as_str()) {
+                return Err(NOT_DECLARED);
+            }
         }
-        let vouched = current.credentials.iter().all(|source| {
-            stamp
-                .validations
-                .iter()
-                .any(|(used, at)| used == source && *at >= self.invalidated_at(actor, source))
-        });
-        if stamp.identities != current.identities || !vouched {
+        if !same_identities(&stamp.identities, &current.identities) {
             return Err(IDENTITIES_CHANGED);
         }
-        let unchanged = current.queryable.iter().all(|source| {
-            stamp.fetched_at >= self.invalidated_at(actor, source)
-                && stamp.identities.iter().all(|(_, key, value)| {
-                    stamp.fetched_at >= self.identity_invalidated_at(source, key, value)
-                })
-        });
-        if !unchanged {
-            return Err(FETCHED_BEFORE_CHANGE);
+        for i in 0..current.credentials.len()
+            invariant
+                self.inv(), current.queryable@.len() > 0,
+                forall|j: int| 0 <= j < i ==> claims_used_stand(*stamp, *actor, self.recorded(), #[trigger] current.credentials@[j]@),
+        {
+            if !self.vouched(actor, stamp, current.credentials[i].as_str()) {
+                assert(!claims_used_stand(*stamp, *actor, self.recorded(), current.credentials@[i as int]@));
+                return Err(IDENTITIES_CHANGED);
+            }
+        }
+        for i in 0..current.queryable.len()
+            invariant
+                self.inv(), current.queryable@.len() > 0,
+                forall|j: int, k: int| 0 <= j < i && 0 <= k < self.recorded().len()
+                    ==> !outdates(#[trigger] self.recorded()[k], *stamp, *actor, #[trigger] current.queryable@[j]@),
+        {
+            if !self.unchanged(actor, stamp, current.queryable[i].as_str()) {
+                return Err(FETCHED_BEFORE_CHANGE);
+            }
         }
         match stamp.valid_until {
             Some(valid_until) if now < valid_until => Ok(Some(valid_until)),
             _ => Err(PAST_VALIDITY),
         }
     }
+
+    /// Whether `stamp` used claims from the credential-borne `source` that
+    /// were validated at or after every invalidation of them.
+    fn vouched(&self, actor: &IpAddr, stamp: &Stamp, source: &str) -> (vouched: bool)
+        requires self.inv(),
+        ensures vouched == claims_used_stand(*stamp, *actor, self.recorded(), source@),
+    {
+        let since = self.invalidated_at(actor, source);
+        for i in 0..stamp.validations.len()
+            invariant
+                stands(self.recorded(), *actor, source@, since),
+                since > 0 ==> exists|k: int| 0 <= k < self.recorded().len() && (#[trigger] self.recorded()[k]).at == since
+                    && withdraws(self.recorded()[k], *actor, source@),
+                forall|j: int| 0 <= j < i ==> !((#[trigger] stamp.validations@[j]).0@ == source@ && stamp.validations@[j].1 >= since),
+        {
+            if stamp.validations[i].0.as_str() == source && stamp.validations[i].1 >= since {
+                assert(stands(self.recorded(), *actor, source@, stamp.validations@[i as int].1));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `stamp` began at or after every invalidation of what the
+    /// queryable `source` answers for the actor and for the identities it
+    /// asked by.
+    fn unchanged(&self, actor: &IpAddr, stamp: &Stamp, source: &str) -> (unchanged: bool)
+        requires self.inv(),
+        ensures
+            unchanged ==> forall|k: int| 0 <= k < self.recorded().len()
+                ==> !outdates(#[trigger] self.recorded()[k], *stamp, *actor, source@),
+            !unchanged ==> stamp.fetched_at < self.floor() || exists|k: int| 0 <= k < self.recorded().len()
+                && outdates(#[trigger] self.recorded()[k], *stamp, *actor, source@),
+    {
+        if stamp.fetched_at < self.invalidated_at(actor, source) {
+            return false;
+        }
+        for i in 0..stamp.identities.len()
+            invariant
+                self.inv(),
+                forall|j: int, k: int| 0 <= j < i && 0 <= k < self.recorded().len()
+                    && (#[trigger] self.recorded()[k]).input
+                        == Input::Identity(source@, (#[trigger] stamp.identities@[j]).1@, stamp.identities@[j].2@)
+                    ==> self.recorded()[k].at <= stamp.fetched_at,
+        {
+            let (_, key, value) = &stamp.identities[i];
+            if stamp.fetched_at < self.identity_invalidated_at(source, key.as_str(), value.as_str()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// [Freshness::known], under the lock.
+    fn known(&self, actor: &IpAddr, current: &Current, now: SystemTime) -> (result: Result<Option<SystemTime>, &'static str>)
+        requires self.inv(),
+        ensures
+            // The actor is known only if the enrichment held for it makes it fresh, and until that ends.
+            result matches Ok(until) ==> is_fresh_until(*self, *actor, *current, instant(now), until),
+            // It is refused only if that enrichment doesn't, or began before a change no longer remembered by itself.
+            result is Err ==> current.queryable@.len() > 0 && (self.held().contains_key(*actor) ==> {
+                let stamp = self.held()[*actor];
+                !makes_fresh(stamp, *actor, *current, self.recorded(), instant(now)) || stamp.fetched_at < self.floor()
+            }),
+    {
+        if current.queryable.is_empty() {
+            return Ok(None);
+        }
+        match self.stamps.get(actor) {
+            Some(stamp) => self.check(actor, stamp, current, now),
+            None => Err(NOT_ENRICHED),
+        }
+    }
+
+    /// [Freshness::admits], under the lock.
+    fn admits(&self, actor: &IpAddr, enrichment: &Enrichment, current: &Current, now: SystemTime) -> (result: Result<(), &'static str>)
+        requires self.inv(),
+        ensures
+            // An enrichment is admitted only if it asked no service that isn't declared, and makes its actor fresh.
+            result is Ok ==> {
+                &&& forall|i: int| 0 <= i < enrichment.sources@.len() ==> has_text(current.queryable@, #[trigger] enrichment.sources@[i]@)
+                &&& current.queryable@.len() == 0 || exists|stamp: Stamp| #[trigger] stamps_enrichment(stamp, *enrichment)
+                        && makes_fresh(stamp, *actor, *current, self.recorded(), instant(now))
+            },
+    {
+        // Checked apart from the predicate, which holds for every stamp
+        // while no queryable service is declared: an install dropping the
+        // last one must still refuse an answer from it.
+        for i in 0..enrichment.sources.len()
+            invariant forall|j: int| 0 <= j < i ==> has_text(current.queryable@, #[trigger] enrichment.sources@[j]@),
+        {
+            if !lists(&current.queryable, enrichment.sources[i].as_str()) {
+                return Err(NOT_DECLARED);
+            }
+        }
+        let stamp = Stamp::of(enrichment);
+        match self.check(actor, &stamp, current, now) {
+            Ok(_) => Ok(()),
+            Err(why) => Err(why),
+        }
+    }
+
+    /// [Freshness::accept], under the lock.
+    fn accept(&mut self, actor: IpAddr, enrichment: &Enrichment)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            // No recorded change is lost.
+            final(self).recorded() == old(self).recorded() && final(self).floor() == old(self).floor(),
+            // The actor holds this enrichment, and every other actor what it held.
+            exists|stamp: Stamp| #[trigger] stamps_enrichment(stamp, *enrichment) && final(self).held() == old(self).held().insert(actor, stamp),
+            // The claims the enrichment validated itself count from its own position; no other validation changes.
+            forall|who: IpAddr, source: Seq<char>| #[trigger] final(self).validated(who, source)
+                == if who == actor && has_text(enrichment.credentials@, source) { Some(enrichment.fetched_at) } else { old(self).validated(who, source) },
+    {
+        self.stamps.insert(actor, Stamp::of(enrichment));
+        let mut claims = match self.claims.remove(&actor) { Some(claims) => claims, None => HashMap::new() };
+        let ghost was = claims;
+        proof {
+            assert forall|source: Seq<char>| #[trigger] was.deep_view().get(source) == old(self).validated(actor, source) by {}
+        }
+        for i in 0..enrichment.credentials.len()
+            invariant
+                hash_map_inv(&claims),
+                forall|source: Seq<char>| #[trigger] claims.deep_view().get(source)
+                    == if has_text(enrichment.credentials@.take(i as int), source) { Some(enrichment.fetched_at) } else { was.deep_view().get(source) },
+        {
+            let ghost before = claims;
+            set_position(&mut claims, enrichment.credentials[i].as_str(), enrichment.fetched_at);
+            proof {
+                let seen = enrichment.credentials@.take(i as int);
+                let more = enrichment.credentials@.take(i + 1);
+                assert(more =~= seen.push(enrichment.credentials@[i as int]));
+                assert forall|source: Seq<char>| #[trigger] claims.deep_view().get(source)
+                    == if has_text(more, source) { Some(enrichment.fetched_at) } else { was.deep_view().get(source) } by {
+                    lemma_has_text_push(seen, more.last(), source);
+                    assert(before.deep_view().get(source) == if has_text(seen, source) { Some(enrichment.fetched_at) } else { was.deep_view().get(source) });
+                }
+            }
+        }
+        proof { assert(enrichment.credentials@.take(enrichment.credentials@.len() as int) =~= enrichment.credentials@); }
+        self.claims.insert(actor, claims);
+        proof { self.same_changes(*old(self)); }
+    }
+
+    /// The invariant holds on if nothing about the changes differs.
+    proof fn same_changes(self, was: State)
+        requires
+            was.inv(), self.changes == was.changes, self.invalidated == was.invalidated, self.sources == was.sources,
+            self.identities == was.identities, self.identities_floor == was.identities_floor,
+            hash_map_inv(&self.stamps), hash_map_inv(&self.claims),
+            forall|a: IpAddr| #[trigger] self.claims@.contains_key(a) ==> hash_map_inv(&self.claims@[a]),
+        ensures self.inv(),
+    {
+        assert forall|i: int| 0 <= i < self.changes@.len() implies self.covers(#[trigger] self.changes@[i]) by { assert(was.covers(was.changes@[i])); }
+        assert forall|input: Input| #[trigger] self.remembered(input) > 0 implies self.has(input, self.remembered(input)) by {
+            assert(was.remembered(input) == self.remembered(input));
+        }
+    }
+
+    /// The invariant holds on if a change was recorded, and is remembered of its input, or an earlier one is.
+    proof fn one_more(self, was: State, change: Change)
+        requires
+            was.inv(), self.changes@ == was.changes@.push(change), self.identities_floor == was.identities_floor,
+            hash_map_inv(&self.stamps), hash_map_inv(&self.claims), hash_map_inv(&self.invalidated), hash_map_inv(&self.sources), hash_map_inv(&self.identities),
+            forall|a: IpAddr| #[trigger] self.claims@.contains_key(a) ==> hash_map_inv(&self.claims@[a]),
+            forall|a: IpAddr| #[trigger] self.invalidated@.contains_key(a) ==> hash_map_inv(&self.invalidated@[a]),
+            forall|input: Input| #[trigger] self.remembered(input) == if input == change.input && was.remembered(input) < change.at { change.at } else { was.remembered(input) },
+        ensures self.inv(),
+    {
+        let n = was.changes@.len() as int;
+        assert(self.changes@[n] == change);
+        assert forall|i: int| 0 <= i < self.changes@.len() implies self.covers(#[trigger] self.changes@[i]) by {
+            if i < n { assert(was.covers(was.changes@[i])); assert(self.remembered(was.changes@[i].input) >= was.remembered(was.changes@[i].input)); }
+            else { assert(self.remembered(change.input) >= change.at); }
+        }
+        assert forall|input: Input| #[trigger] self.remembered(input) > 0 implies self.has(input, self.remembered(input)) by {
+            if self.remembered(input) == was.remembered(input) {
+                assert(was.has(input, was.remembered(input)));
+                let i = choose|i: int| 0 <= i < n && was.changes@[i] == (Change { input, at: was.remembered(input) });
+                assert(self.changes@[i] == was.changes@[i]);
+            }
+        }
+    }
+
+    /// [Freshness::invalidate], under the lock.
+    fn invalidate(&mut self, actor: IpAddr, source: &str, at: u64)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            // The change is recorded, and nothing else differs.
+            final(self).recorded() == old(self).recorded().push(Change { input: Input::Actor(actor, source@), at }),
+            final(self).held() == old(self).held() && final(self).floor() == old(self).floor(),
+            forall|who: IpAddr, from: Seq<char>| #[trigger] final(self).validated(who, from) == old(self).validated(who, from),
+    {
+        let mut sources = match self.invalidated.remove(&actor) { Some(sources) => sources, None => HashMap::new() };
+        raise_position(&mut sources, source, at);
+        self.invalidated.insert(actor, sources);
+        let ghost change = Change { input: Input::Actor(actor, source@), at };
+        self.changes = Ghost(self.changes@.push(change));
+        proof { self.one_more(*old(self), change); }
+    }
+
+    /// [Freshness::invalidate_source], under the lock.
+    fn invalidate_source(&mut self, source: &str, at: u64)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            // The change is recorded, and nothing else differs.
+            final(self).recorded() == old(self).recorded().push(Change { input: Input::Service(source@), at }),
+            final(self).held() == old(self).held() && final(self).floor() == old(self).floor(),
+            forall|who: IpAddr, from: Seq<char>| #[trigger] final(self).validated(who, from) == old(self).validated(who, from),
+    {
+        raise_position(&mut self.sources, source, at);
+        let ghost change = Change { input: Input::Service(source@), at };
+        self.changes = Ghost(self.changes@.push(change));
+        proof { self.one_more(*old(self), change); }
+    }
+
+    /// Record that `source` may answer otherwise for the identity `(key,
+    /// value)` since log position `at`.
+    fn invalidate_identity(&mut self, source: &str, key: &str, value: &str, at: u64)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            // The change is recorded, and nothing else differs.
+            final(self).recorded() == old(self).recorded().push(Change { input: Input::Identity(source@, key@, value@), at }),
+            final(self).held() == old(self).held() && final(self).floor() == old(self).floor(),
+            forall|who: IpAddr, from: Seq<char>| #[trigger] final(self).validated(who, from) == old(self).validated(who, from),
+    {
+        let named = (source.to_string(), key.to_string(), value.to_string());
+        let held = match self.identities.get(&named) { Some(held) => *held, None => 0 };
+        self.identities.insert(named, later_of(held, at));
+        let ghost change = Change { input: Input::Identity(source@, key@, value@), at };
+        self.changes = Ghost(self.changes@.push(change));
+        proof { self.one_more(*old(self), change); }
+    }
+
+    /// Drop the changes of identities that no held enrichment that can still
+    /// be fresh began before ([Freshness::invalidate_identities]).
+    fn drop_identities(&mut self, now: SystemTime)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            // No recorded change is lost to the predicate: what is dropped is under the floor.
+            final(self).recorded() == old(self).recorded() && final(self).held() == old(self).held(),
+            final(self).floor() >= old(self).floor(),
+            // The floor passes no held enrichment that is still valid, so the cleanup makes no fresh actor unknown.
+            final(self).floor() == old(self).floor() || forall|actor: IpAddr| #[trigger] old(self).held().contains_key(actor)
+                && still_valid(old(self).held()[actor], instant(now)) ==> final(self).floor() <= old(self).held()[actor].fetched_at,
+            forall|who: IpAddr, from: Seq<char>| #[trigger] final(self).validated(who, from) == old(self).validated(who, from),
+    {
+        // With no enrichment held that can still be fresh, no entry changes
+        // a verdict: all of them go.
+        let mut lowest = u64::MAX;
+        for stamp in it: self.stamps.values()
+            invariant
+                self.stamps == old(self).stamps,
+                it.seq().unref().to_set() == self.stamps@.values(),
+                forall|j: int| 0 <= j < it.index() && still_valid(*#[trigger] it.seq()[j], instant(now)) ==> lowest <= it.seq()[j].fetched_at,
+        {
+            let valid = match stamp.valid_until { Some(until) => now < until, None => false };
+            if valid && stamp.fetched_at < lowest {
+                lowest = stamp.fetched_at;
+            }
+        }
+        let (kept, dropped) = split_at_position(&self.identities, lowest);
+        proof {
+            assert forall|actor: IpAddr| #[trigger] old(self).held().contains_key(actor)
+                && still_valid(old(self).held()[actor], instant(now)) implies lowest <= old(self).held()[actor].fetched_at by {
+                assert(self.stamps@.values().contains(self.stamps@[actor]));
+            }
+        }
+        if let Some(dropped) = dropped {
+            self.identities = kept;
+            self.identities_floor = later_of(self.identities_floor, dropped);
+        }
+        proof {
+            assert forall|i: int| 0 <= i < self.changes@.len() implies self.covers(#[trigger] self.changes@[i]) by { assert(old(self).covers(old(self).changes@[i])); }
+            assert forall|input: Input| #[trigger] self.remembered(input) > 0 implies self.has(input, self.remembered(input)) by {
+                assert(self.remembered(input) == old(self).remembered(input));
+                assert(old(self).has(input, old(self).remembered(input)));
+            }
+        }
+    }
+
+    /// [Freshness::invalidate_identities], under the lock.
+    fn invalidate_identities(&mut self, source: &str, named: &Vec<(String, String)>, at: u64, now: SystemTime)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            // Every named identity's change is recorded, and no recorded change is lost.
+            final(self).recorded() == old(self).recorded() + identity_changes(source@, named@, at),
+            final(self).held() == old(self).held(),
+            final(self).floor() >= old(self).floor(),
+            // The floor passes no held enrichment that is still valid, so the cleanup makes no fresh actor unknown.
+            final(self).floor() == old(self).floor() || forall|actor: IpAddr| #[trigger] old(self).held().contains_key(actor)
+                && still_valid(old(self).held()[actor], instant(now)) ==> final(self).floor() <= old(self).held()[actor].fetched_at,
+            forall|who: IpAddr, from: Seq<char>| #[trigger] final(self).validated(who, from) == old(self).validated(who, from),
+    {
+        for i in 0..named.len()
+            invariant
+                self.inv(),
+                self.recorded() =~= old(self).recorded() + identity_changes(source@, named@.take(i as int), at),
+                self.held() == old(self).held() && self.floor() == old(self).floor(),
+                forall|who: IpAddr, from: Seq<char>| #[trigger] self.validated(who, from) == old(self).validated(who, from),
+        {
+            proof { assert(named@.take(i + 1) =~= named@.take(i as int).push(named@[i as int])); }
+            self.invalidate_identity(source, named[i].0.as_str(), named[i].1.as_str(), at);
+        }
+        proof { assert(named@.take(named@.len() as int) =~= named@); }
+        self.drop_identities(now);
+    }
+
+    /// [Freshness::forget], under the lock.
+    fn forget(&mut self, actor: &IpAddr)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            // The actor holds nothing, so the next one at its address starts unknown; only changes naming it are gone.
+            final(self).recorded() == old(self).recorded().filter(|change: Change| !names_actor(change, *actor)),
+            final(self).held() == old(self).held().remove(*actor),
+            final(self).floor() == old(self).floor(),
+            forall|who: IpAddr, source: Seq<char>| #[trigger] final(self).validated(who, source)
+                == if who == *actor { None } else { old(self).validated(who, source) },
+    {
+        self.stamps.remove(actor);
+        self.claims.remove(actor);
+        self.invalidated.remove(actor);
+        self.deadlines.remove(actor);
+        let ghost keeps = |change: Change| !names_actor(change, *actor);
+        self.changes = Ghost(self.changes@.filter(keeps));
+        proof {
+            let was = old(self).changes@;
+            assert forall|i: int| 0 <= i < self.changes@.len() implies self.covers(#[trigger] self.changes@[i]) by {
+                was.lemma_filter_contains_rev(keeps, self.changes@[i]);
+                broadcast use vstd::seq_lib::group_filter_ensures;
+                let change = self.changes@[i];
+                assert(self.changes@.contains(change));
+                assert(keeps(change) && was.contains(change));
+                let j = choose|j: int| 0 <= j < was.len() && was[j] == change;
+                assert(old(self).covers(was[j]));
+                assert(self.remembered(change.input) == old(self).remembered(change.input));
+            }
+            assert forall|input: Input| #[trigger] self.remembered(input) > 0 implies self.has(input, self.remembered(input)) by {
+                assert(self.remembered(input) == old(self).remembered(input));
+                let change = Change { input, at: self.remembered(input) };
+                assert(old(self).has(input, change.at));
+                assert(keeps(change));
+                let j = choose|j: int| 0 <= j < was.len() && was[j] == change;
+                was.lemma_filter_contains(keeps, j);
+            }
+        }
+    }
+}
+
+/// The identities changed after log position `lowest`, and the latest
+/// position of the others, if there are any.
+fn split_at_position(identities: &HashMap<Identity, u64>, lowest: u64) -> (split: (HashMap<Identity, u64>, Option<u64>))
+    requires hash_map_inv(identities),
+    ensures
+        hash_map_inv(&split.0),
+        // Every later one is kept, and nothing else.
+        forall|id: (Seq<char>, Seq<char>, Seq<char>)| #[trigger] split.0.deep_view().contains_key(id)
+            <==> identities.deep_view().contains_key(id) && identities.deep_view()[id] > lowest,
+        forall|id: (Seq<char>, Seq<char>, Seq<char>)| #[trigger] split.0.deep_view().contains_key(id) ==> split.0.deep_view()[id] == identities.deep_view()[id],
+        // The position is not before any that is left out, and not after `lowest`.
+        forall|id: (Seq<char>, Seq<char>, Seq<char>)| #[trigger] identities.deep_view().contains_key(id) && identities.deep_view()[id] <= lowest
+            ==> split.1 is Some && identities.deep_view()[id] <= split.1->0,
+        split.1 matches Some(dropped) ==> dropped <= lowest,
+{
+    let mut kept: HashMap<Identity, u64> = HashMap::new();
+    let mut dropped: Option<u64> = None;
+    for entry in it: identities.iter()
+        invariant
+            hash_map_inv(identities), hash_map_inv(&kept),
+            forall|id: Identity| #[trigger] identities@.contains_key(id) ==> it.seq().contains((&id, &identities@[id])),
+            it.seq().unref().to_set() == identities@.kv_pairs(),
+            forall|j: int| 0 <= j < it.seq().len() ==> identities@.contains_key(*(#[trigger] it.seq()[j]).0) && identities@[*it.seq()[j].0] == *it.seq()[j].1,
+            // Of the entries looked at so far, the later ones are kept, and the others are not after `dropped`.
+            forall|j: int| 0 <= j < it.index() ==> if *(#[trigger] it.seq()[j]).1 > lowest {
+                kept.deep_view().contains_key(it.seq()[j].0.deep_view())
+            } else {
+                dropped is Some && *it.seq()[j].1 <= dropped->0
+            },
+            forall|id: (Seq<char>, Seq<char>, Seq<char>)| #[trigger] kept.deep_view().contains_key(id) ==>
+                identities.deep_view().contains_key(id) && identities.deep_view()[id] > lowest && kept.deep_view()[id] == identities.deep_view()[id],
+            dropped matches Some(latest) ==> latest <= lowest,
+    {
+        let (id, at) = entry;
+        proof { lemma_entry_by_text(*identities, *id); }
+        if *at > lowest {
+            kept.insert((id.0.clone(), id.1.clone(), id.2.clone()), *at);
+        } else {
+            dropped = Some(match dropped { Some(latest) => later_of(latest, *at), None => *at });
+        }
+    }
+    proof {
+        assert forall|text: (Seq<char>, Seq<char>, Seq<char>)| #[trigger] identities.deep_view().contains_key(text) implies {
+            if identities.deep_view()[text] > lowest { kept.deep_view().contains_key(text) }
+            else { dropped is Some && identities.deep_view()[text] <= dropped->0 }
+        } by {
+            lemma_text_of_entry(*identities, text);
+            let id = choose|id: Identity| #[trigger] identities@.contains_key(id) && id.deep_view() == text;
+            lemma_entry_by_text(*identities, id);
+        }
+    }
+    (kept, dropped)
+}
+
+/// The attributes the actor holds.
+// TRUSTED: copies the values of the actor's hash map, each stored under its own key by the functions that check it on
+// the way in; test_attributes_of_contract in this file checks it.
+#[verifier::external_body]
+fn attributes_of(actor: &Actor) -> (held: Vec<Attribute>)
+    ensures lists_attributes(held@, attrs(*actor)),
+{
+    actor.attrs_iter().cloned().collect()
+}
+
+/// The attribute, marked expired.
+// TRUSTED: builds an attribute from the fields of another; test_expired_copy_contract in this file checks each field.
+#[verifier::external_body]
+fn expired_copy(attr: &Attribute) -> (copy: Attribute)
+    ensures is_expired_copy(copy, *attr),
+{
+    Attribute::new(
+        attr.get_key().to_string(),
+        attr.get_value(),
+        UNIX_EPOCH,
+        attr.get_source().to_string(),
+    )
+}
+
+/// `actor` with every attribute it holds from a source `stale` names marked
+/// expired, so it satisfies no allow and fails a deny closed; everything else
+/// is left as it is. A copy: nothing is written.
+pub fn expired(actor: &Actor, stale: impl Fn(&str) -> bool) -> (judged: Actor)
+    requires forall|source: &str| #[trigger] stale.requires((source,)),
+    ensures
+        // The actor holds the same attributes, and is identified by the same ones.
+        identity_keys(judged) == identity_keys(*actor),
+        attrs(judged).dom() == attrs(*actor).dom(),
+        // Each is marked expired if `stale` named its source, and is left as it was if not.
+        forall|key: Seq<char>| #[trigger] attrs(*actor).contains_key(key) ==> {
+            ||| attrs(judged)[key] == attrs(*actor)[key] && answered(stale, attr_source(attrs(*actor)[key]), false)
+            ||| is_expired_copy(attrs(judged)[key], attrs(*actor)[key]) && answered(stale, attr_source(attrs(*actor)[key]), true)
+        },
+{
+    let held = attributes_of(actor);
+    let mut judged = actor.clone();
+    for i in 0..held.len()
+        invariant
+            lists_attributes(held@, attrs(*actor)),
+            forall|source: &str| #[trigger] stale.requires((source,)),
+            identity_keys(judged) == identity_keys(*actor),
+            attrs(judged).dom() == attrs(*actor).dom(),
+            // Those not looked at yet are as they were.
+            forall|j: int| i <= j < held@.len() ==> attrs(judged)[attr_key(#[trigger] held@[j])] == held@[j],
+            forall|j: int| 0 <= j < i ==> {
+                let key = attr_key(#[trigger] held@[j]);
+                ||| attrs(judged)[key] == held@[j] && answered(stale, attr_source(held@[j]), false)
+                ||| is_expired_copy(attrs(judged)[key], held@[j]) && answered(stale, attr_source(held@[j]), true)
+            },
+    {
+        if stale(held[i].get_source()) {
+            let copy = expired_copy(&held[i]);
+            // Replacing an attribute with a copy of itself cannot fail: its key
+            // and value passed the same checks when it was added.
+            proof { lemma_expired_copy_acceptable(copy, held@[i as int]); }
+            let _added = judged.add_attribute(copy);
+            assert(_added is Ok);
+        }
+        proof { assert(attrs(judged).dom() =~= attrs(*actor).dom()); }
+    }
+    judged
+}
+
+} // verus!
+
+impl Default for State {
+    /// A state in which nothing was enriched or changed.
+    fn default() -> Self {
+        State::new()
+    }
 }
 
 /// The freshness of every actor's attributes and the change deadlines
 /// (module doc). One per visa service, in the [crate::assembly::Assembly]
 /// as `freshness`.
-#[derive(Debug, Default)]
+///
+/// The verifier can't read a lock, so this type only takes it and calls
+/// [State], which is proven.
+#[derive(Default)]
 pub struct Freshness {
     state: RwLock<State>,
 }
@@ -346,12 +1137,7 @@ impl Freshness {
     /// the enrichment fresh ([Self::admits]), and then settles the actor's
     /// deadline ([crate::journal::refresh::settle]).
     pub fn accept(&self, actor: IpAddr, enrichment: &Enrichment) {
-        let mut state = self.write();
-        state.stamps.insert(actor, Stamp::of(enrichment));
-        let claims = state.claims.entry(actor).or_default();
-        for source in &enrichment.credentials {
-            claims.insert(source.clone(), enrichment.fetched_at);
-        }
+        self.write().accept(actor, enrichment);
     }
 
     /// Whether `enrichment`, carried by an operation that writes `actor`,
@@ -367,19 +1153,7 @@ impl Freshness {
         current: &Current,
         now: SystemTime,
     ) -> Result<(), &'static str> {
-        // Checked apart from the predicate, which holds for every stamp
-        // while no queryable service is declared: an install dropping the
-        // last one must still refuse an answer from it.
-        if !enrichment
-            .sources
-            .iter()
-            .all(|source| current.queryable.contains(source))
-        {
-            return Err(NOT_DECLARED);
-        }
-        self.read()
-            .check(actor, &Stamp::of(enrichment), current, now)
-            .map(|_| ())
+        self.read().admits(actor, enrichment, current, now)
     }
 
     /// The position the claims `actor` holds from each credential-borne
@@ -448,21 +1222,13 @@ impl Freshness {
         current: &Current,
         now: SystemTime,
     ) -> Result<Option<SystemTime>, &'static str> {
-        if current.queryable.is_empty() {
-            return Ok(None);
-        }
-        let state = self.read();
-        let stamp = state.stamps.get(actor).ok_or(NOT_ENRICHED)?;
-        state.check(actor, stamp, current, now)
+        self.read().known(actor, current, now)
     }
 
     /// Whether the claims `actor` holds from the credential-borne `source`
     /// are fresh: validated at or after every invalidation of them.
     pub fn claims_are_fresh(&self, actor: &IpAddr, source: &str) -> bool {
-        let state = self.read();
-        state
-            .validated_at(actor, source)
-            .is_some_and(|validated| validated >= state.invalidated_at(actor, source))
+        self.read().claims_are_fresh(actor, source)
     }
 
     /// Invalidate what `actor` holds from `source` at log position `at`: a
@@ -470,14 +1236,7 @@ impl Freshness {
     /// Kept for an actor with no enrichment yet, so one that began before it
     /// stays unknown. Only the applier calls this, at an apply.
     pub fn invalidate(&self, actor: IpAddr, source: &str, at: u64) {
-        let mut state = self.write();
-        let held = state
-            .invalidated
-            .entry(actor)
-            .or_default()
-            .entry(source.to_string())
-            .or_default();
-        *held = (*held).max(at);
+        self.write().invalidate(actor, source, at);
     }
 
     /// Invalidate what `source` answers for each identity `(key, value)` of
@@ -510,41 +1269,17 @@ impl Freshness {
         at: u64,
         now: SystemTime,
     ) {
-        let mut state = self.write();
-        for (key, value) in identities {
-            let held = state
-                .identities
-                .entry((source.to_string(), key.clone(), value.clone()))
-                .or_default();
-            *held = (*held).max(at);
-        }
-        // With no enrichment held that can still be fresh, no entry changes
-        // a verdict: all of them go.
-        let lowest = state
-            .stamps
-            .values()
-            .filter(|stamp| stamp.valid_until.is_some_and(|until| now < until))
-            .map(|stamp| stamp.fetched_at)
-            .min()
-            .unwrap_or(u64::MAX);
-        let dropped = state
-            .identities
-            .values()
-            .filter(|at| **at <= lowest)
-            .max()
-            .copied();
-        if let Some(dropped) = dropped {
-            state.identities.retain(|_, at| *at > lowest);
-            state.identities_floor = state.identities_floor.max(dropped);
-        }
+        let named = identities
+            .into_iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        self.write().invalidate_identities(source, &named, at, now);
     }
 
     /// Invalidate what every actor holds from `source` at log position `at`.
     /// Only the applier calls this, at an apply.
     pub fn invalidate_source(&self, source: &str, at: u64) {
-        let mut state = self.write();
-        let held = state.sources.entry(source.to_string()).or_default();
-        *held = (*held).max(at);
+        self.write().invalidate_source(source, at);
     }
 
     /// The position of the latest invalidation of what every actor holds
@@ -558,11 +1293,7 @@ impl Freshness {
     /// the applier calls this, at the apply of an operation that removes the
     /// actor.
     pub fn forget(&self, actor: &IpAddr) {
-        let mut state = self.write();
-        state.stamps.remove(actor);
-        state.claims.remove(actor);
-        state.invalidated.remove(actor);
-        state.deadlines.remove(actor);
+        self.write().forget(actor);
     }
 
     /// Store a change deadline for `actor`, unless an earlier one is
@@ -610,7 +1341,11 @@ impl Freshness {
             .copied();
         (due, next)
     }
+}
 
+verus! {
+
+impl Freshness {
     /// `actor` as the evaluator is to judge it: every claim it holds from a
     /// service `credential` names (a credential-borne service the current
     /// policy declares) that is not fresh ([Self::claims_are_fresh]) marked
@@ -619,37 +1354,487 @@ impl Freshness {
     /// queryable service vended is decided for the actor as a whole
     /// ([crate::attr_refresh::is_fresh]). An actor without an address has no
     /// fresh claims.
-    pub fn judged(&self, actor: &Actor, credential: impl Fn(&str) -> bool) -> Actor {
-        let addr = actor.get_zpr_addr().copied();
-        expired(actor, |source| {
-            credential(source) && addr.is_none_or(|addr| !self.claims_are_fresh(&addr, source))
-        })
+    pub fn judged(&self, actor: &Actor, credential: impl Fn(&str) -> bool) -> (judged: Actor)
+        requires forall|source: &str| #[trigger] credential.requires((source,)),
+        ensures
+            // The actor holds the same attributes, and is identified by the same ones.
+            identity_keys(judged) == identity_keys(*actor),
+            attrs(judged).dom() == attrs(*actor).dom(),
+            // Each is marked expired if it is a claim that is not fresh, and is left as it was if not.
+            forall|key: Seq<char>| #[trigger] attrs(*actor).contains_key(key) ==> {
+                let source = attr_source(attrs(*actor)[key]);
+                ||| attrs(judged)[key] == attrs(*actor)[key] && (answered(credential, source, false) || claims_were(cached_addr(*actor), source, true))
+                ||| is_expired_copy(attrs(judged)[key], attrs(*actor)[key]) && answered(credential, source, true) && claims_were(cached_addr(*actor), source, false)
+            },
+    {
+        let addr = actor.get_zpr_addr();
+        let judged = expired(actor, |source: &str| -> (stale: bool)
+            requires credential.requires((source,)),
+            ensures
+                stale ==> credential.ensures((source,), true) && claims_were(cached_addr(*actor), source@, false),
+                !stale ==> credential.ensures((source,), false) || claims_were(cached_addr(*actor), source@, true),
+        {
+            credential(source) && match addr { Some(addr) => !self.claims_are_fresh(addr, source), None => true }
+        });
+        judged
     }
 }
 
-/// `actor` with every attribute it holds from a source `stale` names marked
-/// expired, so it satisfies no allow and fails a deny closed; everything else
-/// is left as it is. A copy: nothing is written.
-pub fn expired(actor: &Actor, stale: impl Fn(&str) -> bool) -> Actor {
-    let stale: Vec<Attribute> = actor
-        .attrs_iter()
-        .filter(|attr| stale(attr.get_source()))
-        .map(|attr| {
-            Attribute::new(
-                attr.get_key().to_string(),
-                attr.get_value(),
-                UNIX_EPOCH,
-                attr.get_source().to_string(),
-            )
-        })
-        .collect();
-    let mut judged = actor.clone();
-    for attr in stale {
-        // Replacing an attribute with a copy of itself cannot fail: its key
-        // and value passed the same checks when it was added.
-        let _ = judged.add_attribute(attr);
+} // verus!
+
+/// Concrete answers of [State], and of [expired]. The verifier derives each one from the contracts alone, and `cargo test`
+/// checks the real code gives it.
+#[cfg(test)]
+mod spots {
+    use super::*;
+    use crate::visa_mgr::spots::address;
+    use crate::visareq_worker::expiry_spots::at;
+    use vstd::pervasive::runtime_assert;
+
+    verus! {
+
+    /// The identity of the actor in the examples: its CN, `cn`.
+    fn cn(name: &str) -> (id: Identity)
+        ensures id.0@ == "zpr"@, id.1@ == "cn"@, id.2@ == name@,
+    {
+        ("zpr".to_string(), "cn".to_string(), name.to_string())
     }
-    judged
+
+    /// An enrichment that asked `hr` by the CN `a` at position 10, using claims `idp` vouched for at position 5, and that
+    /// is valid until second 100.
+    fn enriched() -> (enrichment: Enrichment)
+        ensures
+            enrichment.fetched_at == 10,
+            enrichment.sources@.len() == 1 && enrichment.sources@[0]@ == "hr"@,
+            enrichment.identities@.len() == 1 && enrichment.identities@[0].1@ == "cn"@ && enrichment.identities@[0].2@ == "a"@,
+            enrichment.identities@[0].0@ == "zpr"@,
+            enrichment.valid_until matches Some(until) && instant(until) == 100 * 1_000_000_000,
+            enrichment.credentials@.len() == 0,
+            enrichment.vouched@.len() == 1 && enrichment.vouched@[0].0@ == "idp"@ && enrichment.vouched@[0].1 == 5,
+    {
+        Enrichment {
+            fetched_at: 10,
+            sources: vec!["hr".to_string()],
+            identities: vec![cn("a")],
+            attrs: Vec::new(),
+            valid_until: Some(at(100)),
+            credentials: Vec::new(),
+            vouched: vec![("idp".to_string(), 5)],
+        }
+    }
+
+    /// What an actor with the CN `name` must have been enriched by, if policy declares `source`; its CN is a claim of
+    /// `idp`.
+    fn needed(source: &str, name: &str) -> (current: Current)
+        ensures
+            current.queryable@.len() == 1 && current.queryable@[0]@ == source@,
+            current.identities@.len() == 1 && current.identities@[0].1@ == "cn"@ && current.identities@[0].2@ == name@,
+            current.identities@[0].0@ == "zpr"@,
+            current.credentials@.len() == 1 && current.credentials@[0]@ == "idp"@,
+    {
+        Current { queryable: vec![source.to_string()], identities: vec![cn(name)], credentials: vec!["idp".to_string()] }
+    }
+
+    /// The texts of the examples differ.
+    proof fn lemma_texts_differ()
+        ensures "a"@ != "b"@, "hr"@ != "idp"@, "hr"@ != "ops"@, "idp"@ != "ops"@,
+    {
+        reveal_strlit("a"); reveal_strlit("b"); reveal_strlit("hr"); reveal_strlit("idp"); reveal_strlit("ops");
+        assert("a"@[0] != "b"@[0]);
+        assert("hr"@.len() == 2 && "idp"@.len() == 3 && "ops"@.len() == 3);
+        assert("idp"@[0] != "ops"@[0]);
+    }
+
+    /// A state that holds the enrichment `enriched()` for the actor at `address()`.
+    fn holding(actor: IpAddr) -> (state: State)
+        ensures
+            state.inv(), state.floor() == 0, state.recorded().len() == 0,
+            state.held().contains_key(actor) && is_example(state.held()[actor]),
+    {
+        let mut state = State::new();
+        let enrichment = enriched();
+        state.accept(actor, &enrichment);
+        proof {
+            let stamp = choose|stamp: Stamp| #[trigger] stamps_enrichment(stamp, enrichment)
+                && state.held() == Map::<IpAddr, Stamp>::empty().insert(actor, stamp);
+            lemma_example(stamp, enrichment);
+        }
+        state
+    }
+
+    /// The stamp says what `enriched()` does.
+    spec fn is_example(stamp: Stamp) -> bool {
+        &&& stamp.fetched_at == 10
+        &&& forall|source: Seq<char>| #[trigger] has_text(stamp.sources@, source) == (source == "hr"@)
+        &&& identity_texts(stamp.identities@) == seq![("zpr"@, "cn"@, "a"@)]
+        &&& stamp.valid_until matches Some(until) && instant(until) == 100 * 1_000_000_000
+        &&& forall|source: Seq<char>, at: u64| #[trigger] listed_at(stamp.validations@, source, at) <==> source == "idp"@ && at == 5
+    }
+
+    proof fn lemma_example(stamp: Stamp, enrichment: Enrichment)
+        requires
+            stamps_enrichment(stamp, enrichment),
+            enrichment.fetched_at == 10,
+            enrichment.sources@.len() == 1 && enrichment.sources@[0]@ == "hr"@,
+            enrichment.identities@.len() == 1 && enrichment.identities@[0].1@ == "cn"@ && enrichment.identities@[0].2@ == "a"@,
+            enrichment.identities@[0].0@ == "zpr"@,
+            enrichment.valid_until matches Some(until) && instant(until) == 100 * 1_000_000_000,
+            enrichment.credentials@.len() == 0,
+            enrichment.vouched@.len() == 1 && enrichment.vouched@[0].0@ == "idp"@ && enrichment.vouched@[0].1 == 5,
+        ensures is_example(stamp),
+    {
+        assert(identity_texts(enrichment.identities@) =~= seq![("zpr"@, "cn"@, "a"@)]);
+        assert(!exists|i: int| 0 <= i < enrichment.credentials@.len() && #[trigger] enrichment.credentials@[i]@ == "idp"@);
+        assert forall|source: Seq<char>, at: u64| #[trigger] listed_at(stamp.validations@, source, at) <==> source == "idp"@ && at == 5 by {
+            assert(!has_text(enrichment.credentials@, source));
+            assert(enrichment.vouched@[0].1 == 5);
+        }
+        assert forall|source: Seq<char>| #[trigger] has_text(stamp.sources@, source) == (source == "hr"@) by {
+            assert(has_text(enrichment.sources@, source) == (source == "hr"@)) by { assert(enrichment.sources@[0]@ == "hr"@); }
+        }
+    }
+
+    /// With no change recorded that matters, the example's enrichment makes its actor fresh before second 100.
+    proof fn lemma_fresh(stamp: Stamp, actor: IpAddr, needed: Current, changes: Seq<Change>, now: int)
+        requires
+            is_example(stamp), now < 100 * 1_000_000_000,
+            needed.queryable@.len() == 1 && needed.queryable@[0]@ == "hr"@,
+            identity_texts(needed.identities@) == seq![("zpr"@, "cn"@, "a"@)],
+            needed.credentials@.len() == 1 && needed.credentials@[0]@ == "idp"@,
+            forall|i: int| 0 <= i < changes.len() ==> !outdates(#[trigger] changes[i], stamp, actor, "hr"@),
+            forall|i: int| 0 <= i < changes.len() ==> !withdraws(#[trigger] changes[i], actor, "idp"@),
+        ensures makes_fresh(stamp, actor, needed, changes, now),
+    {
+        assert(listed_at(stamp.validations@, "idp"@, 5));
+        assert(claims_used_stand(stamp, actor, changes, "idp"@));
+        assert(has_text(stamp.sources@, "hr"@));
+    }
+
+    /// The identities of an example, as texts.
+    proof fn lemma_identities(current: Current, name: Seq<char>)
+        requires
+            current.identities@.len() == 1 && current.identities@[0].0@ == "zpr"@ && current.identities@[0].1@ == "cn"@
+                && current.identities@[0].2@ == name,
+        ensures identity_texts(current.identities@) == seq![("zpr"@, "cn"@, name)],
+    {
+        assert(identity_texts(current.identities@) =~= seq![("zpr"@, "cn"@, name)]);
+    }
+
+    /// Whether the example's actor is known at second `secs`, after `hr` changed at position `changed`.
+    fn known_after_service_change(changed: u64, secs: u32) -> (known: bool)
+        ensures known == (changed <= 10 && secs < 100),
+    {
+        let actor = address();
+        let mut state = holding(actor);
+        state.invalidate_source("hr", changed);
+        let current = needed("hr", "a");
+        let now = at(secs);
+        let result = state.known(&actor, &current, now);
+        proof {
+            lemma_texts_differ();
+            lemma_identities(current, "a"@);
+            let stamp = state.held()[actor];
+            assert(state.recorded()[0] == (Change { input: Input::Service("hr"@), at: changed }));
+            if changed <= 10 && secs < 100 { lemma_fresh(stamp, actor, current, state.recorded(), instant(now)); }
+            if makes_fresh(stamp, actor, current, state.recorded(), instant(now)) {
+                assert(!outdates(state.recorded()[0], stamp, actor, current.queryable@[0]@));
+            }
+        }
+        result.is_ok()
+    }
+
+    /// pdd_spot: an actor fetched at position 10 is fresh after a change at 10, and unknown after one at 11, or once its
+    /// answer has ended.
+    #[test]
+    fn spot_service_change_makes_unknown() {
+        runtime_assert(known_after_service_change(10, 99));
+        runtime_assert(!known_after_service_change(11, 99));
+        runtime_assert(!known_after_service_change(10, 100));
+    }
+
+    /// pdd_refute: an actor fetched before its service changed is not still known.
+    #[cfg(pdd_refute = "known_despite_change")]
+    #[test]
+    fn refute_known_despite_change() {
+        runtime_assert(known_after_service_change(11, 99)); // must fail: known_despite_change
+    }
+
+    /// pdd_refute: an answer is no longer good at the moment it ends.
+    #[cfg(pdd_refute = "known_past_validity")]
+    #[test]
+    fn refute_known_past_validity() {
+        runtime_assert(known_after_service_change(10, 100)); // must fail: known_past_validity
+    }
+
+    /// Whether the example's actor is known after a notice at position 11 that names the CN `name`, and its cleanup.
+    fn known_after_notice(name: &str) -> (known: bool)
+        ensures known == (name@ != "a"@),
+    {
+        let actor = address();
+        let mut state = holding(actor);
+        let named = vec![("cn".to_string(), name.to_string())];
+        let ghost stamp = state.held()[actor];
+        let now = at(50);
+        proof { assert(still_valid(stamp, instant(now))); }
+        state.invalidate_identities("hr", &named, 11, now);
+        let current = needed("hr", "a");
+        let result = state.known(&actor, &current, now);
+        proof {
+            lemma_texts_differ();
+            lemma_identities(current, "a"@);
+            let change = Change { input: Input::Identity("hr"@, "cn"@, name@), at: 11 };
+            assert(state.recorded().len() == 1 && state.recorded()[0] == change);
+            let texts = identity_texts(stamp.identities@);
+            assert(texts.len() == stamp.identities@.len() && texts[0] == ("zpr"@, "cn"@, "a"@));
+            assert(stamp.identities@[0].1@ == "cn"@ && stamp.identities@[0].2@ == "a"@);
+            if name@ != "a"@ {
+                assert(!outdates(change, stamp, actor, "hr"@));
+                lemma_fresh(stamp, actor, current, state.recorded(), instant(now));
+            } else {
+                assert(outdates(change, stamp, actor, "hr"@));
+            }
+            if makes_fresh(stamp, actor, current, state.recorded(), instant(now)) {
+                assert(!outdates(state.recorded()[0], stamp, actor, current.queryable@[0]@));
+            }
+        }
+        result.is_ok()
+    }
+
+    /// pdd_spot: a notice makes unknown an actor looked up by the identity it names, and no other; its cleanup changes
+    /// neither.
+    #[test]
+    fn spot_notice_names_an_identity() {
+        proof { lemma_texts_differ(); }
+        runtime_assert(!known_after_notice("a"));
+        runtime_assert(known_after_notice("b"));
+    }
+
+    /// pdd_refute: a notice about another identity doesn't make the actor unknown.
+    #[cfg(pdd_refute = "notice_hits_everyone")]
+    #[test]
+    fn refute_notice_hits_everyone() {
+        proof { lemma_texts_differ(); }
+        runtime_assert(!known_after_notice("b")); // must fail: notice_hits_everyone
+    }
+
+    /// Whether the example's enrichment, in flight since position 10, is admitted after a notice at `changed` that names
+    /// its identity. No enrichment is held, so the cleanup drops the notice's own entry.
+    fn admitted_after_cleanup(changed: u64) -> (admitted: bool)
+        ensures changed > 10 ==> !admitted,
+    {
+        let actor = address();
+        let mut state = State::new();
+        let named = vec![("cn".to_string(), "a".to_string())];
+        let now = at(50);
+        state.invalidate_identities("hr", &named, changed, now);
+        let current = needed("hr", "a");
+        let enrichment = enriched();
+        let result = state.admits(&actor, &enrichment, &current, now);
+        proof {
+            let change = Change { input: Input::Identity("hr"@, "cn"@, "a"@), at: changed };
+            assert(state.recorded().len() == 1 && state.recorded()[0] == change);
+            assert forall|stamp: Stamp| #[trigger] stamps_enrichment(stamp, enrichment) && changed > 10
+                implies !makes_fresh(stamp, actor, current, state.recorded(), instant(now)) by {
+                lemma_example(stamp, enrichment);
+                let texts = identity_texts(stamp.identities@);
+                assert(texts.len() == stamp.identities@.len() && texts[0] == ("zpr"@, "cn"@, "a"@));
+                assert(stamp.identities@[0].1@ == "cn"@ && stamp.identities@[0].2@ == "a"@);
+                assert(outdates(state.recorded()[0], stamp, actor, current.queryable@[0]@));
+            }
+        }
+        result.is_ok()
+    }
+
+    /// pdd_spot: a fetch in flight that began before a notice is refused, though the notice was cleaned up meanwhile.
+    #[test]
+    fn spot_cleanup_hides_no_change() {
+        runtime_assert(!admitted_after_cleanup(11));
+    }
+
+    /// pdd_refute: the cleanup doesn't let through a fetch from before the notice.
+    #[cfg(pdd_refute = "cleanup_hides_change")]
+    #[test]
+    fn refute_cleanup_hides_change() {
+        runtime_assert(admitted_after_cleanup(11)); // must fail: cleanup_hides_change
+    }
+
+    /// Whether the example's actor is known if policy declares `source`, and its CN is `name` now.
+    fn known_if_needed(source: &str, name: &str) -> (known: bool)
+        ensures known == (source@ == "hr"@ && name@ == "a"@),
+    {
+        let actor = address();
+        let state = holding(actor);
+        let current = needed(source, name);
+        let now = at(50);
+        let result = state.known(&actor, &current, now);
+        proof {
+            lemma_identities(current, name@);
+            let stamp = state.held()[actor];
+            if source@ == "hr"@ && name@ == "a"@ { lemma_fresh(stamp, actor, current, state.recorded(), instant(now)); }
+            if makes_fresh(stamp, actor, current, state.recorded(), instant(now)) {
+                assert(has_text(stamp.sources@, current.queryable@[0]@));
+                assert(seq![("zpr"@, "cn"@, "a"@)][0] == seq![("zpr"@, "cn"@, name@)][0]);
+            }
+        }
+        result.is_ok()
+    }
+
+    /// pdd_spot: an actor is known only if the services policy declares now were asked, by the identity it has now.
+    #[test]
+    fn spot_other_service_or_identity_is_unknown() {
+        proof { lemma_texts_differ(); }
+        runtime_assert(known_if_needed("hr", "a"));
+        runtime_assert(!known_if_needed("ops", "a"));
+        runtime_assert(!known_if_needed("hr", "b"));
+    }
+
+    /// pdd_refute: a service that wasn't asked isn't taken as having no answer.
+    #[cfg(pdd_refute = "unasked_service_ignored")]
+    #[test]
+    fn refute_unasked_service_ignored() {
+        proof { lemma_texts_differ(); }
+        runtime_assert(known_if_needed("ops", "a")); // must fail: unasked_service_ignored
+    }
+
+    /// Whether the example's actor is known after the login service `idp` changed at `changed`: its CN came from there, and
+    /// was vouched for at position 5.
+    fn known_after_login_change(changed: u64) -> (known: bool)
+        ensures known == (changed <= 5),
+    {
+        let actor = address();
+        let mut state = holding(actor);
+        state.invalidate(actor, "idp", changed);
+        let current = needed("hr", "a");
+        let now = at(50);
+        let result = state.known(&actor, &current, now);
+        proof {
+            lemma_texts_differ();
+            lemma_identities(current, "a"@);
+            let stamp = state.held()[actor];
+            let change = Change { input: Input::Actor(actor, "idp"@), at: changed };
+            assert(state.recorded().len() == 1 && state.recorded()[0] == change);
+            assert(withdraws(change, actor, "idp"@) && !withdraws(change, actor, "hr"@));
+            if claims_used_stand(stamp, actor, state.recorded(), "idp"@) {
+                let i = choose|i: int| 0 <= i < stamp.validations@.len() && (#[trigger] stamp.validations@[i]).0@ == "idp"@
+                    && stands(state.recorded(), actor, "idp"@, stamp.validations@[i].1);
+                assert(listed_at(stamp.validations@, "idp"@, stamp.validations@[i].1));
+                assert(changed <= 5);
+            }
+            if changed <= 5 {
+                assert(listed_at(stamp.validations@, "idp"@, 5));
+                assert(stands(state.recorded(), actor, "idp"@, 5));
+                assert(claims_used_stand(stamp, actor, state.recorded(), "idp"@));
+                assert(has_text(stamp.sources@, "hr"@));
+                assert(makes_fresh(stamp, actor, current, state.recorded(), instant(now)));
+            }
+            if makes_fresh(stamp, actor, current, state.recorded(), instant(now)) {
+                assert(claims_used_stand(stamp, actor, state.recorded(), current.credentials@[0]@));
+            }
+        }
+        result.is_ok()
+    }
+
+    /// pdd_spot: an actor looked up by a login's claim is unknown once that login no longer counts.
+    #[test]
+    fn spot_login_change_makes_unknown() {
+        runtime_assert(known_after_login_change(5));
+        runtime_assert(!known_after_login_change(6));
+    }
+
+    /// pdd_refute: a claim withdrawn after it was vouched for is no key to look an actor up by.
+    #[cfg(pdd_refute = "withdrawn_claim_counts")]
+    #[test]
+    fn refute_withdrawn_claim_counts() {
+        runtime_assert(known_after_login_change(6)); // must fail: withdrawn_claim_counts
+    }
+
+    /// pdd_spot: an actor that left leaves nothing: the next one at its address starts unknown.
+    #[test]
+    fn spot_next_actor_starts_unknown() {
+        let actor = address();
+        let mut state = holding(actor);
+        state.forget(&actor);
+        let current = needed("hr", "a");
+        runtime_assert(state.known(&actor, &current, at(50)).is_err());
+    }
+
+    /// pdd_refute: the enrichment of an actor that left doesn't count for the next one.
+    #[cfg(pdd_refute = "forgotten_actor_known")]
+    #[test]
+    fn refute_forgotten_actor_known() {
+        let actor = address();
+        let mut state = holding(actor);
+        state.forget(&actor);
+        let current = needed("hr", "a");
+        runtime_assert(state.known(&actor, &current, at(50)).is_ok()); // must fail: forgotten_actor_known
+    }
+
+    /// Whether claims of `idp` that a login at position 10 validated are fresh, after they were withdrawn at `changed`.
+    fn claims_after(changed: u64) -> (fresh: bool)
+        ensures fresh == (changed <= 10),
+    {
+        let actor = address();
+        let mut login = enriched();
+        login.credentials = vec!["idp".to_string()];
+        let mut state = State::new();
+        state.accept(actor, &login);
+        state.invalidate(actor, "idp", changed);
+        proof {
+            assert(login.credentials@[0]@ == "idp"@);
+            assert(has_text(login.credentials@, "idp"@));
+            assert(state.validated(actor, "idp"@) == Some(10u64));
+            assert(state.recorded()[0] == (Change { input: Input::Actor(actor, "idp"@), at: changed }));
+        }
+        state.claims_are_fresh(&actor, "idp")
+    }
+
+    /// pdd_spot: a login's claims are fresh until they are withdrawn.
+    #[test]
+    fn spot_claims_follow_the_login() {
+        runtime_assert(claims_after(10));
+        runtime_assert(!claims_after(11));
+    }
+
+    /// pdd_refute: withdrawn claims are not fresh.
+    #[cfg(pdd_refute = "withdrawn_claims_fresh")]
+    #[test]
+    fn refute_withdrawn_claims_fresh() {
+        runtime_assert(claims_after(11)); // must fail: withdrawn_claims_fresh
+    }
+
+    /// Whether the actor's attribute `role`, which it holds until second 100, is expired at second 50 once judged, if its
+    /// source is `stale`.
+    fn role_expires(stale: bool) -> (expired: bool)
+        ensures expired == stale,
+    {
+        let actor = crate::visareq_worker::expiry_spots::holding("role", at(100), None).actor;
+        let judged = super::expired(&actor, |_source: &str| -> (answer: bool) ensures answer == stale { stale });
+        proof {
+            assert(attrs(actor).dom().contains("role"@));
+            assert(attrs(actor).contains_key("role"@));
+            assert(attrs(judged).dom().contains("role"@));
+        }
+        match judged.get_attribute("role") {
+            Some(role) => role.is_expired_at(at(50)),
+            None => { proof { assert(false); } false },
+        }
+    }
+
+    /// pdd_spot: a stale attribute is kept but expired, and another one is left as it was.
+    #[test]
+    fn spot_stale_attribute_is_expired() {
+        runtime_assert(role_expires(true));
+        runtime_assert(!role_expires(false));
+    }
+
+    /// pdd_refute: a stale attribute doesn't stay good.
+    #[cfg(pdd_refute = "stale_attribute_stays")]
+    #[test]
+    fn refute_stale_attribute_stays() {
+        runtime_assert(!role_expires(true)); // must fail: stale_attribute_stays
+    }
+
+    } // verus!
 }
 
 #[cfg(test)]
@@ -980,6 +2165,48 @@ mod tests {
         assert_eq!(dept.get_value(), ["v"], "and keeps its value");
         assert!(!judged.get_attribute("device.team").unwrap().is_expired());
         assert!(!judged.get_attribute("zpr.x").unwrap().is_expired());
+    }
+
+    /// [attributes_of] lists each attribute once, and every one could be added again.
+    #[test]
+    fn test_attributes_of_contract() {
+        use libeval::attribute::{ROLE_NODE, key};
+        let mut actor = Actor::new();
+        assert!(attributes_of(&actor).is_empty());
+        for (key, value) in [
+            (key::ZPR_ADDR, "fd5a::1"),
+            (key::ROLE, ROLE_NODE),
+            ("a", "1"),
+        ] {
+            actor
+                .add_attribute(Attribute::builder(key).value(value))
+                .unwrap();
+        }
+        actor.set_services(["web".to_string()].into());
+        let held = attributes_of(&actor);
+        assert_eq!(held.len(), 4);
+        let mut again = Actor::new();
+        for attr in &held {
+            assert_eq!(actor.get_attribute(attr.get_key()), Some(attr));
+            again.add_attribute(attr.clone()).unwrap();
+        }
+        assert_eq!(again, actor);
+    }
+
+    /// [expired_copy] changes the expiry and nothing else.
+    #[test]
+    fn test_expired_copy_contract() {
+        for values in [vec![], vec!["v"], vec!["v", "w"]] {
+            let attr = AttributeSource::new(HR)
+                .builder("device.dept")
+                .expires(SystemTime::now() + Duration::from_secs(600))
+                .values(values);
+            let copy = expired_copy(&attr);
+            assert_eq!(copy.get_key(), attr.get_key());
+            assert_eq!(copy.get_value(), attr.get_value());
+            assert_eq!(copy.get_source(), attr.get_source());
+            assert_eq!(copy.get_expires(), UNIX_EPOCH);
+        }
     }
 
     /// The verdict of libeval's `basic.bin2` policy (it declares the trusted

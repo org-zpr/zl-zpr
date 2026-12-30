@@ -1,9 +1,17 @@
+src/attr_refresh.rs: #[verifier::external_body] fn freshness(asm: &Assembly) -> &Freshness {
+src/attr_refresh.rs: #[verifier::external_body] pub(crate) fn credential(asm: &Assembly, source: &str) -> (borne: bool)
+src/attr_refresh.rs: #[verifier::external_body] pub(crate) fn current(asm: &Assembly, actor: &Actor) -> (needed: Current)
+src/attr_refresh.rs: #[verifier::external_body] pub(crate) fn never_looked_up(asm: &Assembly, addr: &IpAddr) -> (own: bool)
+src/freshness.rs: #[verifier::external_body] fn attributes_of(actor: &Actor) -> (held: Vec<Attribute>)
+src/freshness.rs: #[verifier::external_body] fn expired_copy(attr: &Attribute) -> (copy: Attribute)
+src/freshness.rs: broadcast use {group_hash_axioms, group_laws_eq, axiom_address_is_key, axiom_identity_is_key, lemma_text_keys, lemma_identity_keys, lemma_no_entries};
 src/journal/mark.rs: #[verifier::external_body] fn names_actor(actors: &HashSet<IpAddr>, addr: &IpAddr) -> (named: bool)
 src/journal/mark.rs: #[verifier::external_body] fn names_link(links: &HashSet<(IpAddr, IpAddr)>, a: IpAddr, b: IpAddr) -> (named: bool)
 src/journal/mark.rs: broadcast use {group_hash_axioms, group_btree_axioms};
 src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] #[verifier::reject_recursive_types(T)] pub struct ExSender<T>(tokio::sync::oneshot::Sender<T>);
 src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExAssembly(Assembly);
 src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExConstraints(Constraints);
+src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExFreshness(Freshness);
 src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExFwdPep(FwdPep);
 src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExKeySet(KeySet);
 src/verus_specs.rs: #[verifier::external_type_specification] #[verifier::external_body] pub struct ExLinkId(LinkId);
@@ -20,10 +28,15 @@ src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExTcpUdp
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExVisa(Visa);
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExVisaMetadata(VisaMetadata);
 src/verus_specs.rs: #[verifier::external_type_specification] pub struct ExVisaType(VisaType);
+src/verus_specs.rs: #[verifier::prophetic] pub open spec fn answered<F: Fn(&str) -> bool>(asked: F, source: Seq<char>, answer: bool) -> bool {
+src/verus_specs.rs: pub assume_specification[ <Actor as Clone>::clone ](actor: &Actor) -> (copy: Actor)
 src/verus_specs.rs: pub assume_specification[ <IpAddr as PartialEq>::eq ](a: &IpAddr, b: &IpAddr) -> (same: bool)
 src/verus_specs.rs: pub assume_specification[ <Route as Clone>::clone ](route: &Route) -> (copy: Route)
 src/verus_specs.rs: pub assume_specification[ <Visa as Clone>::clone ](visa: &Visa) -> (copy: Visa)
-src/verus_specs.rs: pub assume_specification[ Actor::get_zpr_addr ](actor: &Actor) -> Option<&IpAddr>;
+src/verus_specs.rs: pub assume_specification[ Actor::get_zpr_addr ](actor: &Actor) -> (addr: Option<&IpAddr>)
+src/verus_specs.rs: pub assume_specification[ Attribute::get_source ](attr: &Attribute) -> (source: &str)
+src/verus_specs.rs: pub assume_specification[ Freshness::claims_are_fresh ](freshness: &Freshness, actor: &IpAddr, source: &str) -> (fresh: bool)
+src/verus_specs.rs: pub assume_specification[ Freshness::known ](freshness: &Freshness, actor: &IpAddr, current: &Current, now: SystemTime) -> (result: Result<Option<SystemTime>, &'static str>)
 src/verus_specs.rs: pub assume_specification[ PacketDesc::dest_addr ](packet: &PacketDesc) -> (addr: &IpAddr)
 src/verus_specs.rs: pub assume_specification[ PacketDesc::source_addr ](packet: &PacketDesc) -> (addr: &IpAddr)
 src/verus_specs.rs: pub assume_specification[ Policy::get_cpol_source ](policy: &Policy, idx: usize) -> Option<&str>;
@@ -33,15 +46,21 @@ src/verus_specs.rs: pub assume_specification[ PolicySnapshot::policy_arc ](snaps
 src/verus_specs.rs: pub assume_specification[ Reading::start ](reading: &Reading) -> u64;
 src/verus_specs.rs: pub assume_specification[ VisaMetadata::new ](
 src/verus_specs.rs: pub assume_specification[ crate::visa_bootstrap::bootstrap_visa_authorized ](
+src/verus_specs.rs: pub broadcast axiom fn axiom_address_is_key()
+src/verus_specs.rs: pub broadcast axiom fn axiom_identity_is_key()
+src/verus_specs.rs: pub uninterp spec fn cached_addr(actor: Actor) -> Option<IpAddr>;
 src/verus_specs.rs: pub uninterp spec fn connects(route: Route, from: IpAddr, to: IpAddr) -> bool;
 src/verus_specs.rs: pub uninterp spec fn docked_at(actor: Actor, addr: IpAddr, node: IpAddr) -> bool;
+src/verus_specs.rs: pub uninterp spec fn freshness_was(state: State) -> bool;
 src/verus_specs.rs: pub uninterp spec fn in_force(policy: Policy) -> bool;
-src/verus_specs.rs: pub uninterp spec fn judged_as(actor: Actor, stored: bool, judged: Judged) -> bool;
 src/verus_specs.rs: pub uninterp spec fn leads_along(route: Route, ingress: IpAddr, path: Option<Seq<IpAddr>>) -> bool;
 src/verus_specs.rs: pub uninterp spec fn link_key(a: IpAddr, b: IpAddr) -> (IpAddr, IpAddr);
+src/verus_specs.rs: pub uninterp spec fn login_borne(source: Seq<char>, answer: bool) -> bool;
 src/verus_specs.rs: pub uninterp spec fn made_up(addr: IpAddr, actor: Actor) -> bool;
 src/verus_specs.rs: pub uninterp spec fn nanos(span: Duration) -> int;
+src/verus_specs.rs: pub uninterp spec fn needs(actor: Actor, needed: Current) -> bool;
 src/verus_specs.rs: pub uninterp spec fn none_overlapped(start: u64, endpoints: Seq<IpAddr>, path: Seq<IpAddr>) -> bool;
+src/verus_specs.rs: pub uninterp spec fn own_address(addr: IpAddr) -> bool;
 src/verus_specs.rs: pub uninterp spec fn peering_authorizes(snapshot: PolicySnapshot, metadata: VisaMetadata) -> bool;
 src/verus_specs.rs: pub uninterp spec fn route_links(route: Route) -> Seq<LinkId>;
 src/verus_specs.rs: pub uninterp spec fn route_up(links: Seq<LinkId>, path: Option<Seq<IpAddr>>) -> bool;
@@ -56,7 +75,6 @@ src/visa_mgr.rs: #[verifier::external_body] async fn path_for_flow(
 src/visa_mgr.rs: #[verifier::external_body] async fn refuse_at_commit(&self, visa_id: u64, why: &str) -> ServiceError {
 src/visa_mgr.rs: #[verifier::external_body] async fn session_key_for(asm: &Assembly, pdesc: &PacketDesc) -> Result<KeySet, ServiceError> {
 src/visa_mgr.rs: #[verifier::external_body] async fn store_pending(&self, vwmd: &VisaWithMetadata) -> Result<(), ServiceError> {
-src/visa_mgr.rs: #[verifier::external_body] fn address() -> (addr: IpAddr)
 src/visa_mgr.rs: #[verifier::external_body] fn forward_to(next_hop: IpAddr) -> FwdPep {
 src/visa_mgr.rs: #[verifier::external_body] fn ipv4_address() -> (addr: IpAddr)
 src/visa_mgr.rs: #[verifier::external_body] fn is_issuable(&self, visa_id: u64) -> (issuable: bool)
@@ -74,6 +92,7 @@ src/visa_mgr.rs: #[verifier::external_body] fn revoked_meanwhile(visa_id: u64) -
 src/visa_mgr.rs: #[verifier::external_body] fn route_still_valid(asm: &Assembly, links: &[LinkId], path: Option<&[IpAddr]>) -> (valid: bool)
 src/visa_mgr.rs: #[verifier::external_body] fn same_path(a: &Option<Vec<IpAddr>>, b: &Option<Vec<IpAddr>>) -> (same: bool)
 src/visa_mgr.rs: #[verifier::external_body] fn unsupported_packet(pdesc: &PacketDesc) -> ServiceError {
+src/visa_mgr.rs: #[verifier::external_body] pub(crate) fn address() -> (addr: IpAddr)
 src/visa_policy.rs: #[verifier::external_body] fn best_route(asm: &Assembly, from: &IpAddr, to: &IpAddr) -> (best: Option<Route>)
 src/visa_policy.rs: #[verifier::external_body] fn evaluate_routes(
 src/visa_policy.rs: #[verifier::external_body] fn no_route_to_use() -> ServiceError {
@@ -83,14 +102,14 @@ src/visareq_worker.rs: #[verifier::external_body] async fn get_actors(
 src/visareq_worker.rs: #[verifier::external_body] async fn service() -> Arc<Assembly> {
 src/visareq_worker.rs: #[verifier::external_body] async fn try_aaa_actor(
 src/visareq_worker.rs: #[verifier::external_body] fn anon_expiration() -> SystemTime {
-src/visareq_worker.rs: #[verifier::external_body] fn at(secs: u32) -> (time: SystemTime)
+src/visareq_worker.rs: #[verifier::external_body] fn attributes_indeterminate(actor: &Actor, why: &str) -> ServiceError {
 src/visareq_worker.rs: #[verifier::external_body] fn current_policy(asm: &Assembly) -> (policy: Arc<Policy>)
 src/visareq_worker.rs: #[verifier::external_body] fn distribute_in_background(asm: Arc<Assembly>, visawmd: VisaWithMetadata, requesting_node: IpAddr) {
-src/visareq_worker.rs: #[verifier::external_body] fn holding(key: &str, expires: SystemTime, known_until: Option<SystemTime>) -> (judged: Judged)
 src/visareq_worker.rs: #[verifier::external_body] fn hours(hours: u32) -> Duration {
 src/visareq_worker.rs: #[verifier::external_body] fn later(time: SystemTime, by: Duration) -> (sum: SystemTime)
 src/visareq_worker.rs: #[verifier::external_body] fn no_rules() -> (policy: Arc<Policy>)
 src/visareq_worker.rs: #[verifier::external_body] fn no_such_rule(idx: usize) -> ServiceError {
+src/visareq_worker.rs: #[verifier::external_body] fn nudge_if_due(asm: &Assembly, actor: &Actor, now: SystemTime) {
 src/visareq_worker.rs: #[verifier::external_body] fn one_rule() -> (policy: Policy)
 src/visareq_worker.rs: #[verifier::external_body] fn opening_to(asm: &Assembly, port: u16) -> (job: VisaRequestJob)
 src/visareq_worker.rs: #[verifier::external_body] fn role_policy() -> (policy: Policy)
@@ -99,7 +118,8 @@ src/visareq_worker.rs: #[verifier::external_body] fn some_route() -> Route {
 src/visareq_worker.rs: #[verifier::external_body] fn span(secs: u32) -> (span: Duration)
 src/visareq_worker.rs: #[verifier::external_body] fn visa_mgr(asm: &Assembly) -> &VisaMgr {
 src/visareq_worker.rs: #[verifier::external_body] pub(crate) async fn pause_if_gated(node: &IpAddr, point: Point) {
-src/visareq_worker.rs: #[verifier::external_body] pub(crate) fn judged_for_visa(asm: &Assembly, actor: &Actor, stored: bool) -> (result: Result<Judged, ServiceError>)
+src/visareq_worker.rs: #[verifier::external_body] pub(crate) fn at(secs: u32) -> (time: SystemTime)
+src/visareq_worker.rs: #[verifier::external_body] pub(crate) fn holding(key: &str, expires: SystemTime, known_until: Option<SystemTime>) -> (judged: Judged)
 src/vreq_log.rs: #[verifier::external_body] pub(crate) fn attributes_unknown(node: &IpAddr, packet: &PacketDesc, why: &ServiceError) {
 src/vreq_log.rs: #[verifier::external_body] pub(crate) fn authentication_expired(end: &str, actor: &Actor) {
 src/vreq_log.rs: #[verifier::external_body] pub(crate) fn denied_by_policy() {

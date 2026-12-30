@@ -917,6 +917,8 @@ for every policy, actor and packet:
 | `MarkState`, the in-progress mark (`vs`) | An operation that covers the visa and was in progress when the request read the mark, or began since, is never missed. A request is refused only for such an operation, or if the mark can't tell: more than 65,536 operations ended meanwhile, or the request no longer holds its reading. |
 | `visa_verdict` (`vs`) | A live visa is kept only if policy still allows its packet in the visa's own role, on its stored path. So one without an actor at either address is never kept (operator decision, 2026-12-29). A bootstrap visa is kept only while the relay's peering authorizes it. |
 | `VisaMgr::actualize_visa_for_target_node` (`vs`) | A node's copy has the visa's id and expiry. It grants what the visa grants or, on a node that only forwards, nothing. |
+| `judged_for_visa` (`vs`) | A decision gets an actor only if its attributes are fresh, and learns until when. Its login claims (OIDC) that are not fresh are marked expired, and nothing else about it changes. An actor that is not stored, or is the visa service's own, is never looked up and taken as it is. |
+| `freshness::State`, what is known of every actor's attributes (`vs`) | An actor is fresh only if its attributes were fetched from every service policy declares, by the identities it has now; no change recorded for the actor, for an identity it was looked up by, or for a service is later than the fetch; the login claims it was looked up by still stood; and the answers are still valid. The cleanup of old change notices never hides a change, and never makes an actor with a valid answer unknown. An actor is refused wrongly only if its fetch began before a notice that was cleaned up; it is then fetched again. |
 | `Actor::get_authentication_expiration` | Authentication ends with the first to expire of the device's authority, the user's authority and the identity attributes the actor holds. |
 
 **Proven means "matches the contract", not "secure".** The contracts state the
@@ -930,9 +932,15 @@ Not proven:
 - That a packet policy allows does get a visa. The proofs of the request path say only
   when one may be issued.
 - What the request path reads and calls: the actor store, the docking table, the router,
-  how fresh an actor's attributes are (`judged_for_visa`), who may be made up as an actor
-  that isn't authenticated yet (`try_aaa_actor`), the session keys, and the path. The
-  proofs name what each returned, and assume that it is right.
+  who may be made up as an actor that isn't authenticated yet (`try_aaa_actor`), the
+  session keys, and the path. The proofs name what each returned, and assume that it is
+  right.
+- That every change of an attribute is recorded, that a trusted service answers truthfully,
+  and that the services and identities a fetch must have used are read rightly from policy
+  (`attr_refresh::current`).
+- That an actor's freshness and its login claims are judged by one state: they are read one
+  after the other, and a change can land between. The commit checks are for that.
+- That the address an actor carries, by which its freshness is looked up, is the packet's.
 - That what a request read still holds when its visa is issued. The commit checks are for
   that. They rest on each control operation raising the mark over every visa it can
   invalidate, before it reads the visa set, and holding it until it is applied. Tests
