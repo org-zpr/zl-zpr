@@ -681,11 +681,11 @@ pub open spec fn identity_changes(source: Seq<char>, named: Seq<(String, String)
 }
 
 /// `held` is each attribute of the actor once, and the actor could be given each of them again.
-pub open spec fn lists_attributes(held: Seq<Attribute>, actor: Map<Seq<char>, Attribute>) -> bool {
-    &&& forall|i: int| 0 <= i < held.len() ==> actor.contains_key(attr_key(#[trigger] held[i])) && actor[attr_key(held[i])] == held[i]
-            && acceptable(held[i])
-    &&& forall|key: Seq<char>| #[trigger] actor.contains_key(key) ==> exists|i: int| 0 <= i < held.len() && attr_key(#[trigger] held[i]) == key
-    &&& forall|i: int, j: int| 0 <= i < j < held.len() ==> attr_key(#[trigger] held[i]) != attr_key(#[trigger] held[j])
+pub open spec fn lists_attributes(held: Seq<&Attribute>, actor: Map<Seq<char>, Attribute>) -> bool {
+    &&& forall|i: int| 0 <= i < held.len() ==> actor.contains_key(attr_key(#[trigger] *held[i])) && actor[attr_key(*held[i])] == *held[i]
+            && acceptable(*held[i])
+    &&& forall|key: Seq<char>| #[trigger] actor.contains_key(key) ==> exists|i: int| 0 <= i < held.len() && attr_key(#[trigger] *held[i]) == key
+    &&& forall|i: int, j: int| 0 <= i < j < held.len() ==> attr_key(#[trigger] *held[i]) != attr_key(#[trigger] *held[j])
 }
 
 /// `copy` is the attribute, but expired since the start of time as the clock counts it.

@@ -55,7 +55,7 @@ src/connection_control.rs: #[verifier::external_body] pub(crate) fn actor_of(nod
 src/connection_control.rs: #[verifier::external_body] pub(crate) fn address(text: &str) -> IpAddr {
 src/connection_control.rs: #[verifier::external_body] pub(crate) fn approved_as(actor: Actor) -> (approved: Approved)
 src/connection_control.rs: #[verifier::external_body] pub(crate) fn own_addr(asm: &Assembly) -> (addr: IpAddr)
-src/freshness.rs: #[verifier::external_body] fn attributes_of(actor: &Actor) -> (held: Vec<Attribute>)
+src/freshness.rs: #[verifier::external_body] fn attributes_of(actor: &Actor) -> (held: Vec<&Attribute>)
 src/freshness.rs: #[verifier::external_body] fn expired_copy(attr: &Attribute) -> (copy: Attribute)
 src/freshness.rs: broadcast use {group_hash_axioms, group_laws_eq, axiom_address_is_key, axiom_identity_is_key, lemma_text_keys, lemma_identity_keys, lemma_no_entries};
 src/journal/join.rs: #[verifier::external_body] async fn assembly() -> Assembly {
