@@ -3,7 +3,7 @@ src/actor.rs: #[verifier::external_body] fn authenticated(device: SystemTime, id
 src/actor.rs: #[verifier::external_body] fn identity_key_names(&self) -> (names: &[String])
 src/actor.rs: #[verifier::external_body] pub(crate) fn fingerprint(&self) -> (text: String)
 src/actor.rs: #[verifier::external_body] pub(crate) fn unstamped_attributes(&self) -> (claims: Vec<Attribute>)
-src/attribute.rs: #[verifier::external_body] pub(crate) fn stamp(key: &str, value: &str) -> (attr: Attribute)
+src/attribute.rs: #[verifier::external_body] pub fn stamp(key: &str, value: &str) -> (attr: Attribute)
 src/eval.rs: #[verifier::external_body] fn address_claim() -> (attr: Attribute)
 src/eval.rs: #[verifier::external_body] fn cn_claim() -> (attr: Attribute)
 src/eval.rs: #[verifier::external_body] fn color_ctx() -> (ctx: EvalContext)
@@ -82,16 +82,17 @@ src/verus_specs.rs: pub assume_specification[ Policy::com_policies ](policy: &Po
 src/verus_specs.rs: pub assume_specification[ Policy::get_vinst ](policy: &Policy) -> (vinst: u64)
 src/verus_specs.rs: pub assume_specification[ Policy::vouches_for ](policy: &Policy, attr: &Attribute) -> (vouched: bool)
 src/verus_specs.rs: pub assume_specification[ SystemTime::now ]() -> (now: SystemTime)
+src/verus_specs.rs: pub uninterp spec fn address_in(text: Seq<char>) -> Option<IpAddr>;
 src/verus_specs.rs: pub uninterp spec fn attr_expires(attr: Attribute) -> int;
 src/verus_specs.rs: pub uninterp spec fn attr_key(attr: Attribute) -> Seq<char>;
 src/verus_specs.rs: pub uninterp spec fn attr_source(attr: Attribute) -> Seq<char>;
 src/verus_specs.rs: pub uninterp spec fn attr_values(attr: Attribute) -> Seq<String>;
 src/verus_specs.rs: pub uninterp spec fn attrs(actor: Actor) -> Map<Seq<char>, Attribute>;
+src/verus_specs.rs: pub uninterp spec fn cached_addr(actor: Actor) -> Option<IpAddr>;
 src/verus_specs.rs: pub uninterp spec fn clock_read(now: int) -> bool;
 src/verus_specs.rs: pub uninterp spec fn fingerprint_text(actor: Map<Seq<char>, Attribute>) -> Seq<char>;
 src/verus_specs.rs: pub uninterp spec fn identity_keys(actor: Actor) -> Seq<Seq<char>>;
 src/verus_specs.rs: pub uninterp spec fn instant(time: SystemTime) -> int;
-src/verus_specs.rs: pub uninterp spec fn is_address_text(text: Seq<char>) -> bool;
 src/verus_specs.rs: pub uninterp spec fn join_conds(join: JPolicy) -> Seq<AttrExp>;
 src/verus_specs.rs: pub uninterp spec fn join_grants(join: JPolicy) -> Seq<String>;
 src/verus_specs.rs: pub uninterp spec fn join_makes_node(join: JPolicy) -> bool;

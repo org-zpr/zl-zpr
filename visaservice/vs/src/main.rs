@@ -25,6 +25,7 @@ mod attr_refresh;
 mod auth;
 mod auth_sweep;
 mod config;
+mod conn_log;
 mod connection_control;
 mod core_visas;
 mod counters;

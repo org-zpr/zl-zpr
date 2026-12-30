@@ -34,8 +34,7 @@ verus! {
 #[verifier::external_body]
 pub struct ExPolicy(Policy);
 
-// TRUSTED: opaque; the proofs read an actor only through `attrs` and `identity_keys`. That its cached address equals its
-// address attribute is not stated; the test_add_attribute_zpr_addr tests in actor.rs check it.
+// TRUSTED: opaque; the proofs read an actor only through `attrs`, `identity_keys` and `cached_addr`.
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExActor(Actor);
@@ -254,8 +253,25 @@ pub uninterp spec fn join_makes_node(join: JPolicy) -> bool;
 /// The keys of the attributes that identify an actor, in order.
 pub uninterp spec fn identity_keys(actor: Actor) -> Seq<Seq<char>>;
 
+/// The address the actor keeps beside its attributes.
+pub uninterp spec fn cached_addr(actor: Actor) -> Option<IpAddr>;
+
+/// The IP address the text spells, if it is one.
+pub uninterp spec fn address_in(text: Seq<char>) -> Option<IpAddr>;
+
 /// The text is an IP address.
-pub uninterp spec fn is_address_text(text: Seq<char>) -> bool;
+pub open spec fn is_address_text(text: Seq<char>) -> bool {
+    address_in(text) is Some
+}
+
+/// The address the actor keeps beside its attributes is the one its address attribute spells.
+pub open spec fn address_agrees(actor: Actor) -> bool {
+    cached_addr(actor) == if attrs(actor).contains_key(key::ZPR_ADDR@) {
+        address_in(first_text(attrs(actor)[key::ZPR_ADDR@]))
+    } else {
+        None
+    }
+}
 
 // ---- Outside functions ----
 
@@ -277,7 +293,8 @@ pub assume_specification[ Policy::get_vinst ](policy: &Policy) -> (vinst: u64)
 
 // TRUSTED: every field starts empty.
 pub assume_specification[ Actor::new ]() -> (actor: Actor)
-    ensures attrs(actor) == Map::<Seq<char>, Attribute>::empty(), identity_keys(actor) == Seq::<Seq<char>>::empty();
+    ensures attrs(actor) == Map::<Seq<char>, Attribute>::empty(), identity_keys(actor) == Seq::<Seq<char>>::empty(),
+        cached_addr(actor) is None;
 
 // TRUSTED: checks an address or role value, then inserts into the actor's hash map; test_add_attribute_contract in
 // actor.rs checks both outcomes.
@@ -286,12 +303,18 @@ pub assume_specification[ Actor::add_attribute ](actor: &mut Actor, attr: Attrib
         identity_keys(*final(actor)) == identity_keys(*old(actor)),
         result is Ok == acceptable(attr),
         result is Ok ==> attrs(*final(actor)) == attrs(*old(actor)).insert(attr_key(attr), attr),
-        result is Err ==> attrs(*final(actor)) == attrs(*old(actor));
+        result is Err ==> attrs(*final(actor)) == attrs(*old(actor)),
+        cached_addr(*final(actor)) == if result is Ok && attr_key(attr) == key::ZPR_ADDR@ {
+            address_in(first_text(attr))
+        } else {
+            cached_addr(*old(actor))
+        };
 
 // TRUSTED: replaces one entry of the actor's hash map; test_set_services_contract in actor.rs checks it.
 pub assume_specification[ Actor::set_services ](actor: &mut Actor, services: HashSet<String>)
     ensures
         identity_keys(*final(actor)) == identity_keys(*old(actor)),
+        cached_addr(*final(actor)) == cached_addr(*old(actor)),
         attrs(*final(actor)).remove(key::SERVICES@) == attrs(*old(actor)).remove(key::SERVICES@),
         attrs(*final(actor)).contains_key(key::SERVICES@) == (exists|s: String| services@.contains(s)),
         forall|text: Seq<char>| #[trigger] hosts(attrs(*final(actor)), text) == set_has_text(services@, text);
@@ -301,6 +324,7 @@ pub assume_specification[ Actor::set_services ](actor: &mut Actor, services: Has
 pub assume_specification[ Actor::add_identity_key ](actor: &mut Actor, order: usize, key: &str) -> (result: Result<(), AttributeError>)
     ensures
         attrs(*final(actor)) == attrs(*old(actor)),
+        cached_addr(*final(actor)) == cached_addr(*old(actor)),
         result is Ok == attrs(*old(actor)).contains_key(key@),
         result is Ok && order == usize::MAX ==> identity_keys(*final(actor)) == identity_keys(*old(actor)).push(key@);
 
@@ -708,10 +732,15 @@ pub open spec fn some_pins_address(joins: Seq<JPolicy>) -> bool {
 
 // ---- Approving a connection ----
 
+/// The address claims among `claims`.
+pub open spec fn addresses_among(claims: Seq<Attribute>) -> Seq<Attribute> {
+    claims.filter(|a: Attribute| attr_key(a) == key::ZPR_ADDR@)
+}
+
 /// The address claims among those a peer only asserts. Its other claims are never used.
 pub open spec fn asked_addresses(claims: Option<&[Attribute]>) -> Seq<Attribute> {
     match claims {
-        Some(claims) => claims@.filter(|a: Attribute| attr_key(a) == key::ZPR_ADDR@),
+        Some(claims) => addresses_among(claims@),
         None => Seq::empty(),
     }
 }
@@ -747,6 +776,15 @@ pub open spec fn committed(claims: Seq<Attribute>) -> Map<Seq<char>, Attribute>
         committed(claims.drop_last()).insert(attr_key(claims.last()), claims.last())
     } else {
         committed(claims.drop_last())
+    }
+}
+
+/// The CN of an actor that holds `held`: the first value of its CN attribute.
+pub open spec fn actor_cn(held: Map<Seq<char>, Attribute>) -> Option<Seq<char>> {
+    if held.contains_key(key::CN@) && attr_values(held[key::CN@]).len() > 0 {
+        Some(attr_values(held[key::CN@])[0]@)
+    } else {
+        None
     }
 }
 
@@ -966,10 +1004,25 @@ pub proof fn lemma_asked_address_is_pinned(
     assert(join_cond_met(join_conds(join)[i], all.to_set(), vouched_sources(policy), now));
 }
 
+/// An acceptable claim commits an attribute under its key.
+pub proof fn lemma_committed_has(claims: Seq<Attribute>, claim: Attribute)
+    requires claims.contains(claim), acceptable(claim),
+    ensures committed(claims).contains_key(attr_key(claim)),
+    decreases claims.len(),
+{
+    if claims.last() != claim {
+        let i = choose|i: int| 0 <= i < claims.len() && claims[i] == claim;
+        assert(claims.drop_last()[i] == claim);
+        lemma_committed_has(claims.drop_last(), claim);
+    }
+}
+
 /// A committed attribute is one of the claims, under its own key.
 pub proof fn lemma_committed_from(claims: Seq<Attribute>, k: Seq<char>)
     requires committed(claims).contains_key(k),
-    ensures claims.contains(committed(claims)[k]), attr_key(committed(claims)[k]) == k,
+    ensures
+        claims.contains(committed(claims)[k]), attr_key(committed(claims)[k]) == k,
+        acceptable(committed(claims)[k]),
     decreases claims.len(),
 {
     if acceptable(claims.last()) && attr_key(claims.last()) == k {

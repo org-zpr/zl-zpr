@@ -28,7 +28,7 @@ What is proven, and what isn't: "What is proven" in `docs/VISA_SERVICE.md`.
 | Contracts and proof hints | on the functions, inside `verus!` blocks |
 | What the contracts mean, assumptions about outside code, shared lemmas | `src/verus_specs.rs`, compiled only by the verifier |
 | The list of assumptions, which `verify.sh` compares with the sources | `trusted.txt` |
-| Log messages of proven code (the verifier can't read `tracing` macros) | `src/eval_log.rs`; `src/vreq_log.rs` in `vs` |
+| Log messages of proven code (the verifier can't read `tracing` macros) | `src/eval_log.rs`; `src/vreq_log.rs` and `src/conn_log.rs` in `vs` |
 | Examples | the `spots` and `join_spots` modules in `src/eval.rs`; the modules named `spots` or `*_spots` in `vs` |
 
 `cargo build` erases contracts and proofs, so they cost nothing at run time.
