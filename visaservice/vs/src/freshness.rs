@@ -1074,13 +1074,13 @@ fn split_at_position(identities: &HashMap<Identity, u64>, lowest: u64) -> (split
 }
 
 /// The attributes the actor holds.
-// TRUSTED: copies the values of the actor's hash map, each stored under its own key by the functions that check it on
+// TRUSTED: lists the values of the actor's hash map, each stored under its own key by the functions that check it on
 // the way in; test_attributes_of_contract in this file checks it.
 #[verifier::external_body]
-fn attributes_of(actor: &Actor) -> (held: Vec<Attribute>)
+fn attributes_of(actor: &Actor) -> (held: Vec<&Attribute>)
     ensures lists_attributes(held@, attrs(*actor)),
 {
-    actor.attrs_iter().cloned().collect()
+    actor.attrs_iter().collect()
 }
 
 /// The attribute, marked expired.
@@ -1121,18 +1121,18 @@ pub fn expired(actor: &Actor, stale: impl Fn(&str) -> bool) -> (judged: Actor)
             identity_keys(judged) == identity_keys(*actor),
             attrs(judged).dom() == attrs(*actor).dom(),
             // Those not looked at yet are as they were.
-            forall|j: int| i <= j < held@.len() ==> attrs(judged)[attr_key(#[trigger] held@[j])] == held@[j],
+            forall|j: int| i <= j < held@.len() ==> attrs(judged)[attr_key(#[trigger] *held@[j])] == *held@[j],
             forall|j: int| 0 <= j < i ==> {
-                let key = attr_key(#[trigger] held@[j]);
-                ||| attrs(judged)[key] == held@[j] && answered(stale, attr_source(held@[j]), false)
-                ||| is_expired_copy(attrs(judged)[key], held@[j]) && answered(stale, attr_source(held@[j]), true)
+                let key = attr_key(#[trigger] *held@[j]);
+                ||| attrs(judged)[key] == *held@[j] && answered(stale, attr_source(*held@[j]), false)
+                ||| is_expired_copy(attrs(judged)[key], *held@[j]) && answered(stale, attr_source(*held@[j]), true)
             },
     {
         if stale(held[i].get_source()) {
-            let copy = expired_copy(&held[i]);
+            let copy = expired_copy(held[i]);
             // Replacing an attribute with a copy of itself cannot fail: its key
             // and value passed the same checks when it was added.
-            proof { lemma_expired_copy_acceptable(copy, held@[i as int]); }
+            proof { lemma_expired_copy_acceptable(copy, *held@[i as int]); }
             let _added = judged.add_attribute(copy);
             assert(_added is Ok);
         }
@@ -2230,7 +2230,7 @@ mod tests {
         let held = attributes_of(&actor);
         assert_eq!(held.len(), 4);
         let mut again = Actor::new();
-        for attr in &held {
+        for attr in held {
             assert_eq!(actor.get_attribute(attr.get_key()), Some(attr));
             again.add_attribute(attr.clone()).unwrap();
         }
