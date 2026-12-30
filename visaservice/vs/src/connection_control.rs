@@ -535,8 +535,8 @@ impl ConnectionControl {
         ensures
             // Only a node gets in, and only one whose signed blob proves its CN and which policy admits.
             result matches Ok(approved) ==> is_node_actor(attrs(approved.actor))
-                && exists|blob: SelfSignedBlob, asserted: Seq<Attribute>| blob.cn@ == cn@
-                    && #[trigger] may_join(approved.actor, seq![AuthBlob::SS(blob)], asserted),
+                && exists|blob: SelfSignedBlob, asserted: Seq<Attribute>|
+                    is_blob_of(blob, cn@, challenge_presented@, timestamp, challenge_response@) && #[trigger] may_join(approved.actor, seq![AuthBlob::SS(blob)], asserted),
     {
         // Massage this node authentication request into something that looks like a generic
         // adapter request.
@@ -2038,10 +2038,10 @@ async fn node_connection(asm: &Assembly, addr: &IpAddr, cn: &str, a2a_dh_pubkey:
 }
 
 /// What a node signed, as the blob an adapter would send.
-// TRUSTED: copies its arguments into the fields; the contract needs only the CN.
+// TRUSTED: copies its arguments into the fields.
 #[verifier::external_body]
 fn signed_blob(cn: &str, challenge: &[u8], timestamp: u64, signature: &[u8]) -> (blob: SelfSignedBlob)
-    ensures blob.cn@ == cn@,
+    ensures is_blob_of(blob, cn@, challenge@, timestamp, signature@),
 {
     SelfSignedBlob {
         alg: ChallengeAlg::RsaSha256Pkcs1v15,
@@ -2336,13 +2336,15 @@ impl ConnectionControl {
 
 /// The claim that records the policy's version.
 fn version_claim(policy: &Policy) -> (claim: Attribute)
-    ensures attr_key(claim) == key::CONFIG_ID@, attr_source(claim) == "zpr"@,
+    ensures is_version_claim(claim, *policy),
 {
     let version = match policy.get_version() {
         Some(version) => version,
         None => 0,
     };
-    stamp(key::CONFIG_ID, version.to_string().as_str())
+    let text = version.to_string();
+    proof { assert(is_number_text(version, text@)); }
+    stamp(key::CONFIG_ID, text.as_str())
 }
 
 /// The anchors among the claims (`crate::freshness`): the visa service's own,
@@ -12503,7 +12505,9 @@ pub(crate) mod join_spots {
         requires admitted_with(actor, snapshot, authenticated, asserted, approved, config, vended, own, now),
         ensures
             // The policy's version is one of the claims, and every service answered for them.
-            attr_key(config) == "zpr.config_id"@ && attr_source(config) == "zpr"@,
+            attr_key(config) == "zpr.config_id"@ && attr_source(config) == "zpr"@ && attr_values(config).len() == 1
+                && is_number_text(match policy_version(snapshot_policy(snapshot)) { Some(version) => version, None => 0 },
+                    attr_values(config)[0]@),
             vended_for(snapshot, anchors_among(snapshot, authenticated.push(config)), vended),
             // No service proves a device, or vouches for a user in another's name.
             forall|c: Attribute| #[trigger] vended.contains(c) ==> attr_key(c) != "device.zpr.adapter.cn"@
@@ -12557,10 +12561,18 @@ pub(crate) mod join_spots {
         match control().authenticate_node(asm, challenge.as_slice(), timestamp, DEVICE, signature.as_slice(), addr, None).await {
             Ok(approved) => {
                 proof {
-                    let (blob, asserted) = choose|blob: SelfSignedBlob, asserted: Seq<Attribute>| blob.cn@ == DEVICE@
+                    let (blob, asserted) = choose|blob: SelfSignedBlob, asserted: Seq<Attribute>|
+                        is_blob_of(blob, DEVICE@, challenge@, timestamp, signature@)
                         && #[trigger] may_join(approved.actor, seq![AuthBlob::SS(blob)], asserted);
                     let blobs = seq![AuthBlob::SS(blob)];
                     assert(blobs[0] == AuthBlob::SS(blob));
+                    // What was signed is what the node presented, each part of it.
+                    assert(blob.cn@ == DEVICE@ && blob.challenge@ == challenge@);
+                    assert(blob.timestamp == timestamp && blob.signature@ == signature@);
+                    // So it is the presented timestamp that is not long ago.
+                    let snapshot = choose|snapshot: PolicySnapshot| #[trigger] rightly_identified(approved.actor, snapshot, blobs);
+                    assert(blob_proven(snapshot, blobs[0]));
+                    assert(exists|now: int| #[trigger] clock_read(now) && -180 <= epoch_secs(now) - timestamp <= 180);
                 }
                 runtime_assert(approved.actor.is_node());
                 runtime_assert(has_cn(&approved.actor, DEVICE));
@@ -12568,6 +12580,40 @@ pub(crate) mod join_spots {
             },
             Err(_) => false,
         }
+    }
+
+    /// pdd_refute: a node's blob doesn't have another timestamp than the node presented.
+    #[cfg(pdd_refute = "another_timestamp")]
+    #[test]
+    fn refute_another_timestamp() {
+        let bytes = [1u8, 2];
+        let blob = signed_blob(DEVICE, bytes.as_slice(), 1000, bytes.as_slice());
+        runtime_assert(blob.timestamp == 1001); // must fail: another_timestamp
+    }
+
+    // TRUSTED: test fixture; a policy of version 7.
+    #[verifier::external_body]
+    fn seventh() -> (policy: Arc<Policy>)
+        ensures policy_version(*policy) == Some(7u64),
+    {
+        let container = crate::assembly::tests::make_policy("2024-01-01T00:00:00Z", 7, None);
+        let loaded = crate::loaded_policy::LoadedPolicy::from_container(container.into(), &config::POLICY_MIN_VERSION).unwrap();
+        loaded.policy()
+    }
+
+    /// pdd_spot: the version claim has one value, the policy's version.
+    #[test]
+    fn spot_version_claim() {
+        let claim = version_claim(&seventh());
+        runtime_assert(claim.get_value().len() == 1);
+        proof { assert(is_number_text(7, attr_values(claim)[0]@)); }
+    }
+
+    /// pdd_refute: a policy that has a version isn't recorded as version 0.
+    #[cfg(pdd_refute = "version_is_zero")]
+    #[test]
+    fn refute_version_is_zero() {
+        runtime_assert(version_claim(&seventh()).is_single_value("0")); // must fail: version_is_zero
     }
 
     /// pdd_refute: what this path lets in is no adapter.
@@ -12632,6 +12678,23 @@ pub(crate) mod join_spots {
         );
         // Far beyond any session: a bootstrap authentication doesn't expire.
         assert!(claim.get_expires() > SystemTime::now() + config::VS_AUTH_EXPIRATION / 2);
+    }
+
+    #[test]
+    fn test_version_claim() {
+        assert_eq!(version_claim(&seventh()).get_single_value().unwrap(), "7");
+        // A policy without a version.
+        assert_eq!(version_claim(&no_keys()).get_single_value().unwrap(), "0");
+    }
+
+    #[test]
+    fn test_signed_blob() {
+        let blob = signed_blob(DEVICE, b"challenge", 1000, b"signature");
+        assert_eq!((blob.cn.as_str(), blob.timestamp), (DEVICE, 1000));
+        assert_eq!(
+            (blob.challenge.as_slice(), blob.signature.as_slice()),
+            (&b"challenge"[..], &b"signature"[..])
+        );
     }
 
     #[test]

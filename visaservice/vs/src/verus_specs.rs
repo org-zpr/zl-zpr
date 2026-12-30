@@ -476,8 +476,12 @@ pub assume_specification[ Freshness::known ](freshness: &Freshness, actor: &IpAd
 pub assume_specification[ Freshness::claims_are_fresh ](freshness: &Freshness, actor: &IpAddr, source: &str) -> (fresh: bool)
     ensures exists|state: State| #[trigger] freshness_was(state) && fresh == claims_stand(state, *actor, source@);
 
-// TRUSTED: returns a field; no contract mentions it.
-pub assume_specification[ Policy::get_version ](policy: &Policy) -> Option<u64>;
+/// The version its author gave the policy, if any.
+pub uninterp spec fn policy_version(policy: Policy) -> Option<u64>;
+
+// TRUSTED: returns a field.
+pub assume_specification[ Policy::get_version ](policy: &Policy) -> (version: Option<u64>)
+    ensures version == policy_version(*policy);
 
 // TRUSTED: returns a field; no contract mentions it.
 pub assume_specification[ Policy::vinst ](policy: &Policy) -> u64;
@@ -989,6 +993,19 @@ pub open spec fn has_granted_address(actor: Actor, approved: Actor, claims: Seq<
     }
 }
 
+/// The blob is what a node presented: this signature of this CN, challenge and timestamp.
+pub open spec fn is_blob_of(blob: SelfSignedBlob, cn: Seq<char>, challenge: Seq<u8>, timestamp: u64, signature: Seq<u8>) -> bool {
+    &&& blob.cn@ == cn && blob.challenge@ == challenge
+    &&& blob.timestamp == timestamp && blob.signature@ == signature
+}
+
+/// The visa service's own statement of the policy's version, or of 0 for a policy without one.
+pub open spec fn is_version_claim(claim: Attribute, policy: Policy) -> bool {
+    &&& attr_key(claim) == key::CONFIG_ID@ && attr_source(claim) == "zpr"@
+    &&& attr_values(claim).len() == 1
+    &&& is_number_text(match policy_version(policy) { Some(version) => version, None => 0 }, attr_values(claim)[0]@)
+}
+
 /// Policy approved the actor as `approved`, and then it got its granted address, for claims that are exactly: the anchors
 /// among `authenticated` and `config`, what every trusted service `vended` for them, and `own`, the visa service's address.
 pub open spec fn admitted_with(
@@ -999,7 +1016,7 @@ pub open spec fn admitted_with(
     let known = anchors + vended;
     let claims = known + own;
     // The policy's version is among them, and every trusted service answered.
-    &&& attr_key(config) == key::CONFIG_ID@ && attr_source(config) == "zpr"@
+    &&& is_version_claim(config, snapshot_policy(snapshot))
     &&& vended_for(snapshot, anchors, vended)
     &&& forall|c: Attribute| #[trigger] vended.contains(c) ==> may_vend(snapshot, c)
     // The visa service, and only it, is given its own address.

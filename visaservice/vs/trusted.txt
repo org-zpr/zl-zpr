@@ -45,6 +45,7 @@ src/connection_control.rs: #[verifier::external_body] fn parse_address(text: &st
 src/connection_control.rs: #[verifier::external_body] fn pool() -> NetMgr {
 src/connection_control.rs: #[verifier::external_body] fn refused(why: &str) -> ServiceError {
 src/connection_control.rs: #[verifier::external_body] fn repeated(namespace: &str) -> ServiceError {
+src/connection_control.rs: #[verifier::external_body] fn seventh() -> (policy: Arc<Policy>)
 src/connection_control.rs: #[verifier::external_body] fn signed_blob(cn: &str, challenge: &[u8], timestamp: u64, signature: &[u8]) -> (blob: SelfSignedBlob)
 src/connection_control.rs: #[verifier::external_body] fn signed_by_bootstrap_key(policy: &Policy, ssb: &SelfSignedBlob) -> (result: Result<bool, ServiceError>)
 src/connection_control.rs: #[verifier::external_body] fn stamp_ident(cc: &ConnectionControl, actor: &mut Actor, cn: &str) -> (result: Result<(), ServiceError>)
@@ -111,7 +112,7 @@ src/verus_specs.rs: pub assume_specification[ NetMgr::is_managed_address ](pool:
 src/verus_specs.rs: pub assume_specification[ PacketDesc::dest_addr ](packet: &PacketDesc) -> (addr: &IpAddr)
 src/verus_specs.rs: pub assume_specification[ PacketDesc::source_addr ](packet: &PacketDesc) -> (addr: &IpAddr)
 src/verus_specs.rs: pub assume_specification[ Policy::get_cpol_source ](policy: &Policy, idx: usize) -> Option<&str>;
-src/verus_specs.rs: pub assume_specification[ Policy::get_version ](policy: &Policy) -> Option<u64>;
+src/verus_specs.rs: pub assume_specification[ Policy::get_version ](policy: &Policy) -> (version: Option<u64>)
 src/verus_specs.rs: pub assume_specification[ Policy::vinst ](policy: &Policy) -> u64;
 src/verus_specs.rs: pub assume_specification[ PolicySnapshot::policy_arc ](snapshot: &PolicySnapshot) -> (policy: Arc<Policy>)
 src/verus_specs.rs: pub assume_specification[ Reading::start ](reading: &Reading) -> u64;
@@ -143,6 +144,7 @@ src/verus_specs.rs: pub uninterp spec fn none_overlapped(start: u64, endpoints: 
 src/verus_specs.rs: pub uninterp spec fn not_denylisted(cn: Seq<char>) -> bool;
 src/verus_specs.rs: pub uninterp spec fn own_address(addr: IpAddr) -> bool;
 src/verus_specs.rs: pub uninterp spec fn peering_authorizes(snapshot: PolicySnapshot, metadata: VisaMetadata) -> bool;
+src/verus_specs.rs: pub uninterp spec fn policy_version(policy: Policy) -> Option<u64>;
 src/verus_specs.rs: pub uninterp spec fn queried_service(snapshot: PolicySnapshot, source: Seq<char>) -> bool;
 src/verus_specs.rs: pub uninterp spec fn route_links(route: Route) -> Seq<LinkId>;
 src/verus_specs.rs: pub uninterp spec fn route_up(links: Seq<LinkId>, path: Option<Seq<IpAddr>>) -> bool;
