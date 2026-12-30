@@ -42,7 +42,7 @@ list_trusted() {
       if (/verifier|external/) attrs = attrs $0 " "
       next
     }
-    attrs != "" || /verifier *(::|\()|external_body|assume|admit|axiom|uninterp/ {
+    attrs != "" || /verifier *(::|\()|external_body|assume|(^|[^A-Za-z0-9_])admit *(\(|\/|$)|axiom|uninterp/ {
       print FILENAME ": " attrs $0
     }
     { attrs = "" }

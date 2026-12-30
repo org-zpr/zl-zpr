@@ -320,37 +320,52 @@ pub struct Judged {
 ///
 /// ## Errors
 /// [ServiceError::AttributesIndeterminate] if the actor is unknown.
-// TRUSTED: reads the freshness of the actor's attributes; the contract only names what was read, and which actors are not
-// looked up at all.
-#[verifier::external_body]
 pub(crate) fn judged_for_visa(asm: &Assembly, actor: &Actor, stored: bool) -> (result: Result<Judged, ServiceError>)
-    ensures result matches Ok(judged) ==> judged_as(*actor, stored, judged),
+    ensures
+        // An actor is judged only if it is fresh, with its stale claims marked expired, and until its freshness ends. One
+        // that is never looked up is taken as it is.
+        result matches Ok(judged) ==> judged_as(*actor, stored, judged),
 {
-    let exempt = actor
-        .get_zpr_addr()
-        .is_some_and(|addr| crate::attr_refresh::never_looked_up(asm, addr));
+    let exempt = match actor.get_zpr_addr() {
+        Some(addr) => crate::attr_refresh::never_looked_up(asm, addr),
+        None => false,
+    };
     if !stored || exempt {
         return Ok(Judged {
             actor: actor.clone(),
             known_until: None,
         });
     }
-    let now = std::time::SystemTime::now();
+    let now = SystemTime::now();
+    nudge_if_due(asm, actor, now);
+    match crate::attr_refresh::known(asm, actor, now) {
+        Ok(known_until) => Ok(Judged {
+            actor: crate::attr_refresh::judged(asm, actor),
+            known_until,
+        }),
+        Err(why) => Err(attributes_indeterminate(actor, why)),
+    }
+}
+
+/// Nudge the refresher if a refresh of the actor's attributes is due.
+// TRUSTED: only asks for a refresh later; no contract mentions it.
+#[verifier::external_body]
+fn nudge_if_due(asm: &Assembly, actor: &Actor, now: SystemTime) {
     if let Some(addr) = actor.get_zpr_addr()
         && crate::attr_refresh::due(asm, actor, now)
     {
         asm.refresher.nudge(*addr);
     }
-    let known_until = crate::attr_refresh::known(asm, actor, now).map_err(|why| {
-        ServiceError::AttributesIndeterminate(format!(
-            "actor {:?}: attributes unknown: {why}",
-            actor.get_zpr_addr()
-        ))
-    })?;
-    Ok(Judged {
-        actor: crate::attr_refresh::judged(asm, actor),
-        known_until,
-    })
+}
+
+/// The error for an actor whose attributes are unknown.
+// TRUSTED: the error's text only; no contract mentions it.
+#[verifier::external_body]
+fn attributes_indeterminate(actor: &Actor, why: &str) -> ServiceError {
+    ServiceError::AttributesIndeterminate(format!(
+        "actor {:?}: attributes unknown: {why}",
+        actor.get_zpr_addr()
+    ))
 }
 
 /// Run visa request.
@@ -2612,7 +2627,7 @@ mod tests {
 /// Concrete answers of [compute_expiration]. The verifier derives each one from the contract alone, and `cargo test`
 /// checks the real code gives it.
 #[cfg(test)]
-mod expiry_spots {
+pub(crate) mod expiry_spots {
     use super::*;
     use vstd::pervasive::runtime_assert;
 
@@ -2620,7 +2635,7 @@ mod expiry_spots {
 
     // TRUSTED: test fixture; `secs` seconds after the epoch.
     #[verifier::external_body]
-    fn at(secs: u32) -> (time: SystemTime)
+    pub(crate) fn at(secs: u32) -> (time: SystemTime)
         ensures instant(time) == secs * 1_000_000_000,
     {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs.into())
@@ -2636,7 +2651,7 @@ mod expiry_spots {
 
     // TRUSTED: test fixture; an actor that holds just the attribute `key`, until `expires`, and has no identity.
     #[verifier::external_body]
-    fn holding(key: &str, expires: SystemTime, known_until: Option<SystemTime>) -> (judged: Judged)
+    pub(crate) fn holding(key: &str, expires: SystemTime, known_until: Option<SystemTime>) -> (judged: Judged)
         ensures
             attrs(judged.actor).dom() == set![key@],
             attr_expires(attrs(judged.actor)[key@]) == instant(expires),
@@ -2890,6 +2905,8 @@ mod request_spots {
     use super::tests::build_binding_test_asm;
     use super::*;
     use crate::db::VisaMetadata;
+    #[cfg(verus_only)]
+    use crate::freshness::{Current, State};
     use crate::policy_mgr::PolicySnapshot;
     use crate::test_helpers::make_policy_with_com_conditions;
     #[cfg(verus_only)]
@@ -3186,6 +3203,102 @@ mod request_spots {
         }
     }
 
+    /// pdd_spot: an actor that isn't stored is judged as it is: its attribute keeps its expiry, and nothing ends it sooner.
+    async fn spot_unstored_actor_is_left_as_it_is() -> bool {
+        let asm = service().await;
+        let actor = expiry_spots::holding("role", expiry_spots::at(3000), None).actor;
+        match judged_for_visa(&asm, &actor, false) {
+            Ok(judged) => {
+                runtime_assert(judged.known_until.is_none());
+                match judged.actor.get_attribute("role") {
+                    Some(role) => {
+                        let ends = role.get_expires();
+                        runtime_assert(!(ends < expiry_spots::at(3000)));
+                        runtime_assert(!(expiry_spots::at(3000) < ends));
+                        true
+                    },
+                    None => { runtime_assert(false); false },
+                }
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// pdd_refute: an actor that isn't stored doesn't have its attribute marked expired.
+    #[cfg(pdd_refute = "unstored_actor_expired")]
+    async fn refute_unstored_actor_expired() {
+        let asm = service().await;
+        let actor = expiry_spots::holding("role", expiry_spots::at(3000), None).actor;
+        if let Ok(judged) = judged_for_visa(&asm, &actor, false) {
+            if let Some(role) = judged.actor.get_attribute("role") {
+                runtime_assert(role.get_expires() < expiry_spots::at(3000)); // must fail: unstored_actor_expired
+            }
+        }
+    }
+
+    /// pdd_spot: an actor passed on for a decision is fresh until the time given, with its stale claims marked expired,
+    /// each spelled out here. Tells if the actor was passed on.
+    async fn spot_judged_actor_is_fresh() -> bool {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let (client, _) = ends(&asm, &job).await;
+        let actor = client.actor;
+        match judged_for_visa(&asm, &actor, true) {
+            Ok(judged) => {
+                proof {
+                    let until = judged.known_until;
+                    assert(cached_addr(actor) is Some);
+                    let addr = cached_addr(actor)->0;
+                    // It is the visa service's own, taken as it is, or fresh when the clock was read.
+                    assert(own_address(addr) && until is None || exists|now: int, state: State, needed: Current| {
+                        &&& #[trigger] clock_read(now) && #[trigger] freshness_was(state) && #[trigger] needs(actor, needed)
+                        // Either nothing is there to ask, or the enrichment held for it is good until then.
+                        &&& needed.queryable@.len() == 0 ==> until is None
+                        &&& needed.queryable@.len() > 0 ==> state.held().contains_key(addr)
+                                && makes_fresh(state.held()[addr], addr, needed, state.recorded(), now)
+                                && until == state.held()[addr].valid_until
+                    });
+                    // It holds what it held, and each attribute is as it was or a stale claim marked expired.
+                    assert(identity_keys(judged.actor) == identity_keys(actor));
+                    assert(attrs(judged.actor).dom() == attrs(actor).dom());
+                    assert forall|key: Seq<char>| #[trigger] attrs(actor).contains_key(key) && !own_address(addr) implies {
+                        let (is, was) = (attrs(judged.actor)[key], attrs(actor)[key]);
+                        ||| is == was && (login_borne(attr_source(was), false)
+                                || exists|state: State| #[trigger] freshness_was(state) && claims_stand(state, addr, attr_source(was)))
+                        ||| attr_expires(is) == 0 && attr_source(is) == attr_source(was) && login_borne(attr_source(was), true)
+                                && exists|state: State| #[trigger] freshness_was(state) && !claims_stand(state, addr, attr_source(was))
+                    } by {}
+                }
+                true
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// pdd_spot: a known actor is the visa service's own, which is known without an end, or it is fresh by what was read,
+    /// until that ends. Tells if the actor was known.
+    async fn spot_known_actor_is_fresh() -> bool {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let (client, _) = ends(&asm, &job).await;
+        let actor = client.actor;
+        let now = SystemTime::now();
+        match crate::attr_refresh::known(&asm, &actor, now) {
+            Ok(until) => {
+                proof {
+                    assert(cached_addr(actor) is Some);
+                    let addr = cached_addr(actor)->0;
+                    assert(own_address(addr) && until is None || exists|state: State, needed: Current| {
+                        &&& #[trigger] freshness_was(state) && #[trigger] needs(actor, needed)
+                        &&& is_fresh_until(state, addr, needed, instant(now), until)
+                    });
+                }
+                true
+            },
+            Err(_) => false,
+        }
+    }
+
     /// pdd_spot: with neither actor known, the request is denied: no two actors are made up.
     async fn spot_two_unknown_actors_are_denied() {
         let asm = service().await;
@@ -3285,6 +3398,21 @@ mod request_spots {
     #[tokio::test]
     async fn run_spot_created_visa_passed_every_check() {
         assert!(spot_created_visa_passed_every_check().await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_unstored_actor_is_left_as_it_is() {
+        assert!(spot_unstored_actor_is_left_as_it_is().await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_judged_actor_is_fresh() {
+        assert!(spot_judged_actor_is_fresh().await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_known_actor_is_fresh() {
+        assert!(spot_known_actor_is_fresh().await);
     }
 
     #[tokio::test]

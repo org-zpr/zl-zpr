@@ -1824,7 +1824,7 @@ fn next_hop_in_path<'a>(path: &'a [IpAddr], target_node: &IpAddr) -> Option<&'a 
 /// Concrete answers of [build_visa]. The verifier derives each one from the function's contract alone, and `cargo test`
 /// checks the real code gives it.
 #[cfg(test)]
-mod spots {
+pub(crate) mod spots {
     use super::*;
     use vstd::pervasive::runtime_assert;
     use zpr::packet_info::L3Type;
@@ -1833,7 +1833,7 @@ mod spots {
 
     // TRUSTED: test fixture; a constant.
     #[verifier::external_body]
-    fn address() -> (addr: IpAddr)
+    pub(crate) fn address() -> (addr: IpAddr)
         ensures addr is V6,
     {
         IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
