@@ -12730,4 +12730,20 @@ pub(crate) mod join_spots {
             .unwrap();
         assert_eq!(approved.actor.get_zpr_addr(), Some(&configured));
     }
+
+    /// A CN claim without exactly one value is refused, even if its first value is the blob's CN.
+    #[test]
+    fn test_cn_claim_needs_exactly_one_value() {
+        let blob = unsigned(DEVICE, 1000);
+        for values in [vec![], vec![DEVICE, "other.zpr"]] {
+            let claims = [Attribute::builder(key::CN).values(values)];
+            let err = control()
+                .authenticate_ss_blob_at(&no_keys(), &blob, &claims, at(1000))
+                .unwrap_err();
+            assert!(
+                matches!(&err, ServiceError::AuthenticationFailed(why) if why.contains("cn mismatch")),
+                "{err}"
+            );
+        }
+    }
 }
