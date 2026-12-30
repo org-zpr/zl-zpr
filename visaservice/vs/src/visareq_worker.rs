@@ -3203,6 +3203,39 @@ mod request_spots {
         }
     }
 
+    /// pdd_spot: an actor that isn't stored is judged as it is: its attribute keeps its expiry, and nothing ends it sooner.
+    async fn spot_unstored_actor_is_left_as_it_is() -> bool {
+        let asm = service().await;
+        let actor = expiry_spots::holding("role", expiry_spots::at(3000), None).actor;
+        match judged_for_visa(&asm, &actor, false) {
+            Ok(judged) => {
+                runtime_assert(judged.known_until.is_none());
+                match judged.actor.get_attribute("role") {
+                    Some(role) => {
+                        let ends = role.get_expires();
+                        runtime_assert(!(ends < expiry_spots::at(3000)));
+                        runtime_assert(!(expiry_spots::at(3000) < ends));
+                        true
+                    },
+                    None => { runtime_assert(false); false },
+                }
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// pdd_refute: an actor that isn't stored doesn't have its attribute marked expired.
+    #[cfg(pdd_refute = "unstored_actor_expired")]
+    async fn refute_unstored_actor_expired() {
+        let asm = service().await;
+        let actor = expiry_spots::holding("role", expiry_spots::at(3000), None).actor;
+        if let Ok(judged) = judged_for_visa(&asm, &actor, false) {
+            if let Some(role) = judged.actor.get_attribute("role") {
+                runtime_assert(role.get_expires() < expiry_spots::at(3000)); // must fail: unstored_actor_expired
+            }
+        }
+    }
+
     /// pdd_spot: an actor passed on for a decision is fresh until the time given, with its stale claims marked expired,
     /// each spelled out here. Tells if the actor was passed on.
     async fn spot_judged_actor_is_fresh() -> bool {
@@ -3235,6 +3268,30 @@ mod request_spots {
                         ||| attr_expires(is) == 0 && attr_source(is) == attr_source(was) && login_borne(attr_source(was), true)
                                 && exists|state: State| #[trigger] freshness_was(state) && !claims_stand(state, addr, attr_source(was))
                     } by {}
+                }
+                true
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// pdd_spot: a known actor is the visa service's own, which is known without an end, or it is fresh by what was read,
+    /// until that ends. Tells if the actor was known.
+    async fn spot_known_actor_is_fresh() -> bool {
+        let asm = service().await;
+        let job = opening_to(&asm, 8080);
+        let (client, _) = ends(&asm, &job).await;
+        let actor = client.actor;
+        let now = SystemTime::now();
+        match crate::attr_refresh::known(&asm, &actor, now) {
+            Ok(until) => {
+                proof {
+                    assert(cached_addr(actor) is Some);
+                    let addr = cached_addr(actor)->0;
+                    assert(own_address(addr) && until is None || exists|state: State, needed: Current| {
+                        &&& #[trigger] freshness_was(state) && #[trigger] needs(actor, needed)
+                        &&& is_fresh_until(state, addr, needed, instant(now), until)
+                    });
                 }
                 true
             },
@@ -3344,8 +3401,18 @@ mod request_spots {
     }
 
     #[tokio::test]
+    async fn run_spot_unstored_actor_is_left_as_it_is() {
+        assert!(spot_unstored_actor_is_left_as_it_is().await);
+    }
+
+    #[tokio::test]
     async fn run_spot_judged_actor_is_fresh() {
         assert!(spot_judged_actor_is_fresh().await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_known_actor_is_fresh() {
+        assert!(spot_known_actor_is_fresh().await);
     }
 
     #[tokio::test]

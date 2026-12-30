@@ -241,8 +241,11 @@ pub uninterp spec fn made_up(addr: IpAddr, actor: Actor) -> bool;
 /// `judged` is `actor` as a decision may use it: known to be fresh, until then, with its stale claims marked expired. An
 /// actor that is not `stored`, or is the visa service's own, is never looked up and taken as it is.
 pub open spec fn judged_as(actor: Actor, stored: bool, judged: Judged) -> bool {
-    ||| judged.actor == actor && judged.known_until is None && (!stored || (cached_addr(actor) matches Some(addr) && own_address(addr)))
-    ||| (exists|now: int| #[trigger] clock_read(now) && known_fresh(actor, now, judged.known_until)) && claims_judged(judged.actor, actor)
+    if !stored || (cached_addr(actor) matches Some(addr) && own_address(addr)) {
+        judged.actor == actor && judged.known_until is None
+    } else {
+        (exists|now: int| #[trigger] clock_read(now) && known_fresh(actor, now, judged.known_until)) && claims_judged(judged.actor, actor)
+    }
 }
 
 /// The address is the visa service's own.
@@ -708,26 +711,25 @@ pub broadcast proof fn lemma_no_entries<K: DeepView, V: DeepView>(map: HashMap<K
 }
 
 /// An entry of the map is found by its key's texts.
-pub proof fn lemma_entry_by_text(map: HashMap<Identity, u64>, key: Identity)
-    requires hash_map_inv(&map), map@.contains_key(key),
+pub proof fn lemma_entry_by_text<Key: Eq + std::hash::Hash + DeepView>(map: HashMap<Key, u64>, key: Key)
+    requires hash_map_inv(&map), map@.contains_key(key), obeys_deep_eq::<Key>(),
     ensures map.deep_view().contains_key(key.deep_view()), map.deep_view()[key.deep_view()] == map@[key],
 {
-    broadcast use {lemma_hashmap_deepview_dom, lemma_identity_keys};
+    broadcast use lemma_hashmap_deepview_dom;
     reveal(hash_map_deep_view_impl);
     reveal(obeys_deep_eq);
-    assert(obeys_deep_eq::<Identity>());
-    assert(map@.dom().map(|k: Identity| k.deep_view()).contains(key.deep_view()));
-    let found = choose|k: Identity| map@.contains_key(k) && #[trigger] k.deep_view() == key.deep_view();
+    assert(map@.dom().map(|k: Key| k.deep_view()).contains(key.deep_view()));
+    let found = choose|k: Key| map@.contains_key(k) && #[trigger] k.deep_view() == key.deep_view();
     assert(found.eq_spec(&key));
 }
 
 /// Each text of the map is that of an entry.
-pub proof fn lemma_text_of_entry(map: HashMap<Identity, u64>, text: (Seq<char>, Seq<char>, Seq<char>))
+pub proof fn lemma_text_of_entry<Key: Eq + std::hash::Hash + DeepView>(map: HashMap<Key, u64>, text: Key::V)
     requires map.deep_view().contains_key(text),
-    ensures exists|key: Identity| #[trigger] map@.contains_key(key) && key.deep_view() == text,
+    ensures exists|key: Key| #[trigger] map@.contains_key(key) && key.deep_view() == text,
 {
     broadcast use lemma_hashmap_deepview_dom;
-    assert(map@.dom().map(|k: Identity| k.deep_view()).contains(text));
+    assert(map@.dom().map(|k: Key| k.deep_view()).contains(text));
 }
 
 /// A copy of an attribute with another expiry is as acceptable as the attribute.

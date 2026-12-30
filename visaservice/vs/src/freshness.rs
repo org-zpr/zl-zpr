@@ -270,13 +270,34 @@ fn same_identities(a: &Vec<Identity>, b: &Vec<Identity>) -> (same: bool)
     true
 }
 
+/// A lookup by a borrowed text finds the position whose key reads the same.
+proof fn lemma_position_by_text(positions: &HashMap<String, u64>, source: &str, held: Option<&u64>)
+    requires hash_map_inv(positions), hash_map_get_ensures(positions, source, held),
+    ensures
+        held is Some == positions.deep_view().contains_key(source@),
+        held matches Some(at) ==> *at == positions.deep_view()[source@],
+{
+    match held {
+        Some(at) => {
+            let key = choose|key: String| #[trigger] positions@.contains_key(key) && key@ == source@ && positions@[key] == *at;
+            lemma_entry_by_text(*positions, key);
+        },
+        None => {
+            if positions.deep_view().contains_key(source@) {
+                lemma_text_of_entry(*positions, source@);
+            }
+        },
+    }
+}
+
 /// The position held for `source`, if any.
 fn position(positions: &HashMap<String, u64>, source: &str) -> (at: Option<u64>)
     requires hash_map_inv(positions),
     ensures at == positions.deep_view().get(source@),
 {
-    let named = source.to_string();
-    match positions.get(&named) { Some(at) => Some(*at), None => None }
+    let held = positions.get(source);
+    proof { lemma_position_by_text(positions, source, held); }
+    match held { Some(at) => Some(*at), None => None }
 }
 
 /// Hold the position `at` for `source`.
@@ -885,6 +906,10 @@ impl State {
                 lowest = stamp.fetched_at;
             }
         }
+        // Most notices leave nothing to drop, so look before copying what stays.
+        if !holds_until(&self.identities, lowest) {
+            return;
+        }
         let (kept, dropped) = split_at_position(&self.identities, lowest);
         proof {
             assert forall|actor: IpAddr| #[trigger] old(self).held().contains_key(actor)
@@ -973,6 +998,25 @@ impl State {
             }
         }
     }
+}
+
+/// Whether an identity's latest change is at log position `lowest` or before.
+fn holds_until(identities: &HashMap<Identity, u64>, lowest: u64) -> (some: bool)
+    requires hash_map_inv(identities),
+    ensures some == exists|id: Identity| #[trigger] identities@.contains_key(id) && identities@[id] <= lowest,
+{
+    for entry in it: identities.iter()
+        invariant
+            forall|id: Identity| #[trigger] identities@.contains_key(id) ==> it.seq().contains((&id, &identities@[id])),
+            forall|j: int| 0 <= j < it.seq().len() ==> identities@.contains_key(*(#[trigger] it.seq()[j]).0) && identities@[*it.seq()[j].0] == *it.seq()[j].1,
+            // Those looked at so far are all later.
+            forall|j: int| 0 <= j < it.index() ==> *(#[trigger] it.seq()[j]).1 > lowest,
+    {
+        if *entry.1 <= lowest {
+            return true;
+        }
+    }
+    false
 }
 
 /// The identities changed after log position `lowest`, and the latest

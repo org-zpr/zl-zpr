@@ -142,7 +142,7 @@ verus! {
 // TRUSTED: compares the address with the configured one; the contract only names the answer.
 #[verifier::external_body]
 pub(crate) fn never_looked_up(asm: &Assembly, addr: &IpAddr) -> (own: bool)
-    ensures own ==> own_address(*addr),
+    ensures own == own_address(*addr),
 {
     *addr == asm.config.get_vs_addr()
 }
