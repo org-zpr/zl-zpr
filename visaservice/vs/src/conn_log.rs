@@ -5,7 +5,9 @@ use libeval::actor::Actor;
 use libeval::attribute::{Attribute, key};
 use tracing::{info, warn};
 use vstd::prelude::*;
+use zpr::vsapi_types::{ApiResponseError, ErrorCode};
 
+use crate::error::ServiceError;
 use crate::logging::targets::CC;
 
 /// "node" or "adapter", for the messages below.
@@ -91,6 +93,22 @@ pub(crate) fn grant_honored(cn: &str, granted: &IpAddr) {
 #[verifier::external_body]
 pub(crate) fn not_a_node(cn: &str) {
     info!(target: CC, "connection not approved for cn {cn}: not a node");
+}
+
+/// Log why a renewal or login is refused, and build the refusal: a generic `authError` that echoes nothing, so a probing
+/// caller learns only "rejected".
+// TRUSTED: writes to the log and builds the error, whose text no proof depends on.
+#[verifier::external_body]
+pub(crate) fn renewal_refused(why: &str) -> ServiceError {
+    info!(target: CC, "reauth rejected: {why}");
+    ApiResponseError::new_code_msg(ErrorCode::AuthError, "authentication rejected").into()
+}
+
+/// [renewal_refused], for a device whose blob proves nothing.
+// TRUSTED: writes to the log and builds the error, whose text no proof depends on.
+#[verifier::external_body]
+pub(crate) fn device_renewal_refused(why: ServiceError) -> ServiceError {
+    renewal_refused(&format!("device: {why}"))
 }
 
 } // verus!

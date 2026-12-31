@@ -48,7 +48,9 @@ use crate::oidc::{
     NonceExpectation, OidcError, OidcTrustedService, ValidatedToken, validate_id_token,
 };
 use crate::policy_mgr::PolicySnapshot;
-use crate::trusted_services::{enrich, is_credential_borne};
+use crate::trusted_services::{
+    enrich, is_credential_borne, session_auth_time_key, session_iat_key, session_sub_key,
+};
 #[cfg(verus_only)]
 use crate::verus_specs::*;
 use vstd::prelude::*;
@@ -152,11 +154,27 @@ fn actor_prepared_vinst(actor: &Actor) -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
+verus! {
+
 /// Whether a `reauthorize` targets the calling node's OWN actor: the target
 /// address is the caller's address and the actor there is a node
 /// (zl-zipline#232). Only such a request may change the `user` namespace.
-fn is_self_renewal(actor: &Actor, zpr_addr: &IpAddr, connect_via: &IpAddr) -> bool {
-    zpr_addr == connect_via && actor.is_node()
+fn is_self_renewal(actor: &Actor, zpr_addr: &IpAddr, connect_via: &IpAddr) -> (own: bool)
+    ensures own == is_own_actor(*actor, *zpr_addr, *connect_via),
+{
+    *zpr_addr == *connect_via && actor.is_node()
+}
+
+/// What one `reauthorize` request does to the actor's `user` namespace
+/// (zl-zipline#232; vs.capnp "Re-Authorization").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UserNamespaceChange {
+    /// The namespace set is unchanged: a renewal (or a device-only actor).
+    Keep,
+    /// A node renewing its own actor logs a user in.
+    Gain,
+    /// A node renewing its own actor logs its user out.
+    Drop,
 }
 
 /// Decide what a `reauthorize` blob set does to the actor's `user` namespace,
@@ -185,7 +203,21 @@ fn classify_user_namespace_change(
     actor_has_user_authority: bool,
     user_claims_unknown: bool,
     self_renewal: bool,
-) -> Option<UserNamespaceChange> {
+) -> (change: Option<UserNamespaceChange>)
+    ensures
+        // A device blob comes exactly if the actor has a device authority.
+        change is Some ==> has_ss_blob == actor_has_device,
+        // A logout: the node's own actor has a user authority, and no login came.
+        change == Some(UserNamespaceChange::Drop) <==> has_ss_blob && actor_has_device && self_renewal
+            && !has_oidc_blob && actor_has_user_authority,
+        // A login: on the node's own actor, without a user authority or with a login whose claims are unknown.
+        change == Some(UserNamespaceChange::Gain) <==> has_ss_blob && actor_has_device && self_renewal
+            && has_oidc_blob && if user_credential_backed { user_claims_unknown } else { !actor_has_user_authority },
+        // A renewal: neither, and a login token came exactly if the actor's user authority is from a login.
+        change == Some(UserNamespaceChange::Keep) <==> has_ss_blob == actor_has_device
+            && change != Some(UserNamespaceChange::Drop) && change != Some(UserNamespaceChange::Gain)
+            && has_oidc_blob == user_credential_backed,
+{
     if has_ss_blob != actor_has_device {
         return None;
     }
@@ -209,6 +241,8 @@ fn classify_user_namespace_change(
         _ => None,
     }
 }
+
+} // verus!
 
 /// The actor a logout persists when its policy re-run failed (#63 review): the
 /// loaded actor reduced by the same carry-over rule as a normal logout
@@ -258,15 +292,42 @@ fn unix_secs(t: SystemTime) -> (secs: u64)
 
 } // verus!
 
+verus! {
+
 /// The session anchors of an OIDC login, as read back from an actor
 /// ([current_oidc_session]).
 struct OidcSessionAnchors {
     /// The provider subject the login authenticated.
     sub: String,
-    /// The login's authentication moment: fixed for the session.
-    auth_time: SystemTime,
-    /// The mint moment of the latest token the session was renewed with.
-    iat: SystemTime,
+    /// The login's authentication moment, in UNIX seconds: fixed for the session.
+    auth_time: u64,
+    /// The mint moment of the latest token the session was renewed with, in UNIX seconds.
+    iat: u64,
+}
+
+/// The single value of the actor's attribute `key`, if vouched for by `source`
+/// and unexpired at `now`.
+fn vouched_value<'a>(actor: &'a Actor, source: &str, key: &str, now: SystemTime) -> (value: Option<&'a str>)
+    ensures value matches Some(value) ==> anchored(attrs(*actor), source@, key@, value@, instant(now)),
+{
+    let attr = actor.get_attribute(key)?;
+    let values = attr.get_value();
+    if attr.get_source() == source && attr.get_expires() > now && values.len() == 1 {
+        Some(values[0].as_str())
+    } else {
+        None
+    }
+}
+
+/// The number of seconds that a session anchor's text spells, if it is one.
+// TRUSTED: the standard library's parser; test_seconds_in checks that it reads back what `to_string` writes.
+#[verifier::external_body]
+fn parse_seconds(text: &str) -> (secs: Option<u64>)
+    ensures
+        secs == seconds_in(text@),
+        forall|n: u64| #[trigger] is_number_text(n, text@) ==> secs == Some(n),
+{
+    text.parse().ok()
 }
 
 /// The session of the OIDC provider `source` that `actor` carries, if the
@@ -281,27 +342,26 @@ fn current_oidc_session(
     source: &str,
     fresh: bool,
     now: SystemTime,
-) -> Option<OidcSessionAnchors> {
-    // The single value of `key`, if vouched for by `source` and unexpired.
-    let vouched = |key: String| {
-        actor
-            .get_attribute(&key)
-            .filter(|a| a.get_source() == source && a.get_expires() > now)
-            .and_then(|a| a.get_single_value().ok())
-    };
-    let anchor = |key: String| {
-        let secs = vouched(key)?.parse::<u64>().ok()?;
-        SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))
-    };
+) -> (anchors: Option<OidcSessionAnchors>)
+    ensures
+        // Each anchor is the provider's own, unexpired, and what the provider holds here was not withdrawn.
+        anchors matches Some(anchors) ==> fresh
+            && carries_login(attrs(*actor), source@, anchors.sub@, anchors.auth_time, anchors.iat, instant(now)),
+{
     if !fresh {
         return None;
     }
+    let sub = vouched_value(actor, source, session_sub_key(source).as_str(), now)?;
+    let auth_time = vouched_value(actor, source, session_auth_time_key(source).as_str(), now)?;
+    let iat = vouched_value(actor, source, session_iat_key(source).as_str(), now)?;
     Some(OidcSessionAnchors {
-        sub: vouched(crate::trusted_services::session_sub_key(source))?.to_string(),
-        auth_time: anchor(crate::trusted_services::session_auth_time_key(source))?,
-        iat: anchor(crate::trusted_services::session_iat_key(source))?,
+        sub: sub.to_string(),
+        auth_time: parse_seconds(auth_time)?,
+        iat: parse_seconds(iat)?,
     })
 }
+
+} // verus!
 
 /// Whether an attribute is carried over a logout (zl-zipline#232): only
 /// attributes the visa service itself stamped (internal source), and never
@@ -333,6 +393,19 @@ pub(crate) fn attributes_dropped(old: &Actor, new: &Actor) -> bool {
         })
 }
 
+verus! {
+
+/// The time `by` after `time`, if the clock can represent it.
+// TRUSTED: the standard library's addition; test_compute_authority_expiry_never_panics_on_extreme_iat checks both outcomes.
+#[verifier::external_body]
+fn checked_later(time: SystemTime, by: Duration) -> (sum: Option<SystemTime>)
+    ensures
+        sum is Some == representable(instant(time) + nanos(by)),
+        sum matches Some(sum) ==> instant(sum) == instant(time) + nanos(by),
+{
+    time.checked_add(by)
+}
+
 /// Dual-clock OIDC credential expiry (zipline#42): the renewal window
 /// `iat + lifetime` (advances on refresh), capped by the fixed per-login
 /// session ceiling (`auth_time + max_auth_age`; `None` = unbounded). The
@@ -342,16 +415,25 @@ pub(crate) fn compute_authority_expiry(
     iat: SystemTime,
     session_ceiling: Option<SystemTime>,
     lifetime: Duration,
-) -> SystemTime {
+) -> (expiry: SystemTime)
+    ensures
+        // The lifetime after the token was minted, or the login's ceiling if sooner. At once if the clock can't represent the sum.
+        instant(expiry) == credential_end(instant(iat), instant_of(session_ceiling), nanos(lifetime)),
+{
     // Total on any representable input (PR #18 review): an `iat + lifetime`
     // sum past the representable range collapses to `iat` — fail closed (an
     // immediately-expired credential for nonsense input), never a panic.
-    let renewal_expires = iat.checked_add(lifetime).unwrap_or(iat);
+    let renewal_expires = match checked_later(iat, lifetime) {
+        Some(expires) => expires,
+        None => iat,
+    };
     match session_ceiling {
-        Some(ceiling) => renewal_expires.min(ceiling),
-        None => renewal_expires,
+        Some(ceiling) if ceiling < renewal_expires => ceiling,
+        _ => renewal_expires,
     }
 }
+
+} // verus!
 
 verus! {
 
@@ -401,18 +483,6 @@ pub struct ConnectionControl {
     /// Outstanding visa-service-minted OIDC login nonces (`getLoginNonce`):
     /// a node's own login on `reauthorize` must spend one (zl-zipline#232).
     pub(crate) login_nonces: LoginNonceStore,
-}
-
-/// What one `reauthorize` request does to the actor's `user` namespace
-/// (zl-zipline#232; vs.capnp "Re-Authorization").
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum UserNamespaceChange {
-    /// The namespace set is unchanged: a renewal (or a device-only actor).
-    Keep,
-    /// A node renewing its own actor logs a user in.
-    Gain,
-    /// A node renewing its own actor logs its user out.
-    Drop,
 }
 
 impl ConnectionControl {
@@ -915,65 +985,8 @@ impl ConnectionControl {
             )
             .into());
         };
-        let now = SystemTime::now();
-        let mut result = validate_id_token(
-            &blob.id_token,
-            &svc.keys().current(),
-            &svc.params(),
-            NonceExpectation::Required(&blob.nonce),
-            now,
-        );
-        if matches!(
-            result,
-            Err(OidcError::UnknownKid(_)) | Err(OidcError::NoKeys)
-        ) {
-            // Two cache states are recoverable by fetching (zipline#9): UnknownKid
-            // (the provider rotated its signing keys) and NoKeys (policy
-            // shipped an empty seed_jwks, so the very first login finds an
-            // empty cache). Refresh once and retry once. Both triggers derive
-            // from unverified input, so the refresh is coalesced and
-            // rate-limited (see [KeySource::refresh_coalesced]); a failed or
-            // cooldown-refused refresh keeps the cached keys serving and the
-            // retry then fails the same way and is classified below.
-            if let Err(e) = svc.keys().refresh_coalesced().await {
-                warn!(target: CC, "JWKS refresh after validation failure failed for provider '{}': {e}", svc.id());
-            }
-            result = validate_id_token(
-                &blob.id_token,
-                &svc.keys().current(),
-                &svc.params(),
-                NonceExpectation::Required(&blob.nonce),
-                now,
-            );
-        }
-        let token = match result {
-            Ok(token) => token,
-            Err(err) => {
-                // The OidcError detail carries claim names, never values (zipline#8), so
-                // it is safe to log -- but not to send.
-                info!(target: CC, "OIDC token rejected for provider '{}': {err}", svc.id());
-                let api = match err {
-                    OidcError::NoKeys => ApiResponseError::new(
-                        ErrorCode::TemporarilyUnavailable,
-                        "identity provider keys unavailable",
-                        config::OIDC_NO_KEYS_RETRY_SECS,
-                    ),
-                    // UnknownKid after the one refresh+retry is a signature-class
-                    // failure (`ErrorCode` in vs.capnp).
-                    OidcError::Signature(_) | OidcError::UnknownKid(_) => {
-                        ApiResponseError::new_code_msg(
-                            ErrorCode::InvalidSignature,
-                            "token validation failed",
-                        )
-                    }
-                    OidcError::Rejected(_) => ApiResponseError::new_code_msg(
-                        ErrorCode::AuthError,
-                        "authentication rejected",
-                    ),
-                };
-                return Err(api.into());
-            }
-        };
+        let nonce = NonceExpectation::Required(&blob.nonce);
+        let token = Self::validated_token(&svc, &blob.id_token, nonce, SystemTime::now()).await?;
 
         // Dual-clock credential lifetime (zipline#42): the renewal window
         // anchors on the token mint moment (`iat + lifetime`, so a refreshed
@@ -991,15 +1004,75 @@ impl ConnectionControl {
         Self::oidc_outcome(&svc, &token, expires)
     }
 
+    /// Validate an `id_token` against `svc`, the provider policy declares for
+    /// it, for a login or a renewal: which of the two is `nonce`'s to say.
+    ///
+    /// ## Errors
+    /// Classified for the wire as [Self::authenticate_oidc_blob] says.
+    async fn validated_token(
+        svc: &OidcTrustedService,
+        id_token: &str,
+        nonce: NonceExpectation<'_>,
+        now: SystemTime,
+    ) -> Result<ValidatedToken, ServiceError> {
+        let validate =
+            || validate_id_token(id_token, &svc.keys().current(), &svc.params(), nonce, now);
+        let mut result = validate();
+        if matches!(
+            result,
+            Err(OidcError::UnknownKid(_)) | Err(OidcError::NoKeys)
+        ) {
+            // Two cache states are recoverable by fetching (zipline#9): UnknownKid
+            // (the provider rotated its signing keys) and NoKeys (policy
+            // shipped an empty seed_jwks, so the very first login finds an
+            // empty cache). Refresh once and retry once. Both triggers derive
+            // from unverified input, so the refresh is coalesced and
+            // rate-limited (see [KeySource::refresh_coalesced]); a failed or
+            // cooldown-refused refresh keeps the cached keys serving and the
+            // retry then fails the same way and is classified below.
+            if let Err(e) = svc.keys().refresh_coalesced().await {
+                warn!(target: CC, "JWKS refresh after validation failure failed for provider '{}': {e}", svc.id());
+            }
+            result = validate();
+        }
+        result.map_err(|err| {
+            // The OidcError detail carries claim names, never values (zipline#8), so
+            // it is safe to log -- but not to send.
+            info!(target: CC, "OIDC token rejected for provider '{}': {err}", svc.id());
+            let api = match err {
+                OidcError::NoKeys => ApiResponseError::new(
+                    ErrorCode::TemporarilyUnavailable,
+                    "identity provider keys unavailable",
+                    config::OIDC_NO_KEYS_RETRY_SECS,
+                ),
+                // UnknownKid after the one refresh+retry is a signature-class
+                // failure (`ErrorCode` in vs.capnp).
+                OidcError::Signature(_) | OidcError::UnknownKid(_) => {
+                    ApiResponseError::new_code_msg(
+                        ErrorCode::InvalidSignature,
+                        "token validation failed",
+                    )
+                }
+                OidcError::Rejected(_) => {
+                    ApiResponseError::new_code_msg(ErrorCode::AuthError, "authentication rejected")
+                }
+            };
+            api.into()
+        })
+    }
+}
+
+verus! {
+
+impl ConnectionControl {
     /// The user-namespace outcome of a validated OIDC token, shared by the
     /// connect, login and renewal arms: the user authority naming `svc`,
     /// every mapped claim and the session anchors, all vouched for by `svc`
     /// and expiring at `expires`.
     ///
     /// All OIDC session state lives on the actor (zl-zipline#322). The
-    /// session anchors ([crate::trusted_services::session_sub_key],
-    /// [crate::trusted_services::session_auth_time_key],
-    /// [crate::trusted_services::session_iat_key]) hold the token's `sub`,
+    /// session anchors ([session_sub_key], [session_auth_time_key],
+    /// [session_iat_key]) hold the token's `sub`,
     /// `auth_time` and `iat`, which a renewal is bound to. All of it reaches
     /// the actor in the same write, and is replaced or withdrawn together.
     /// The operation that writes it records the fetch ([crate::freshness]):
@@ -1007,30 +1080,39 @@ impl ConnectionControl {
     /// the visa path treats them as expired, and a renewal is refused
     /// ([Self::reauthenticate_oidc_blob]).
     fn oidc_outcome(
-        svc: &Arc<OidcTrustedService>,
+        svc: &OidcTrustedService,
         token: &ValidatedToken,
         expires: SystemTime,
-    ) -> Result<Vec<Attribute>, ServiceError> {
-        let source = AttributeSource::new(svc.id());
-        let mut authd = vec![
-            source
-                .builder(key::USER_AUTHORITY)
-                .expires(expires)
-                .value(svc.id()),
-            source
-                .builder(crate::trusted_services::session_sub_key(svc.id()))
-                .expires(expires)
-                .value(token.sub.clone()),
-            source
-                .builder(crate::trusted_services::session_auth_time_key(svc.id()))
-                .expires(expires)
-                .value(unix_secs(token.auth_time).to_string()),
-            source
-                .builder(crate::trusted_services::session_iat_key(svc.id()))
-                .expires(expires)
-                .value(unix_secs(token.iat).to_string()),
-        ];
-        authd.extend(svc.map_claims(token, expires)?);
+    ) -> (result: Result<Vec<Attribute>, ServiceError>)
+        ensures
+            result matches Ok(claims) ==> {
+                // Every claim is the provider's and ends then: never a CN or a device authority, and a user authority only its own.
+                &&& forall|i: int| 0 <= i < claims@.len() ==> provider_claim(#[trigger] claims@[i], provider_id(*svc), instant(expires))
+                // The login's record is this token's.
+                &&& records_login(claims@, provider_id(*svc), *token)
+            },
+    {
+        let id = svc.id();
+        let (sub, auth_time, iat) = token_facts(token);
+        let (auth_time, iat) = (unix_secs(auth_time).to_string(), unix_secs(iat).to_string());
+        let mut authd: Vec<Attribute> = Vec::new();
+        authd.push(vouched_claim(id, key::USER_AUTHORITY, id, expires));
+        authd.push(vouched_claim(id, session_sub_key(id).as_str(), sub, expires));
+        authd.push(vouched_claim(id, session_auth_time_key(id).as_str(), auth_time.as_str(), expires));
+        authd.push(vouched_claim(id, session_iat_key(id).as_str(), iat.as_str(), expires));
+        proof {
+            lemma_anchor_keys(provider_id(*svc));
+            assert(is_number_text(epoch_secs(token_auth_time(*token)), auth_time@));
+            assert(is_number_text(epoch_secs(token_iat(*token)), iat@));
+        }
+        let mapped = svc.map_claims(token, expires)?;
+        let ghost own = authd@;
+        push_claims(&mut authd, mapped.as_slice());
+        proof {
+            assert forall|i: int| 0 <= i < authd@.len() implies provider_claim(#[trigger] authd@[i], provider_id(*svc), instant(expires)) by {
+                if i < own.len() { assert(authd@[i] == own[i]); } else { assert(authd@[i] == mapped@[i - own.len()]); }
+            }
+        }
         Ok(authd)
     }
 
@@ -1069,90 +1151,36 @@ impl ConnectionControl {
         freshness: &crate::freshness::Freshness,
         actor: &Actor,
         blob: &OidcBlob,
-    ) -> Result<Vec<Attribute>, ServiceError> {
-        /// The uniform session-binding rejection: `authError`, generic
-        /// message, nothing echoed (a probing caller learns only "rejected").
-        fn reject() -> ServiceError {
-            ApiResponseError::new_code_msg(ErrorCode::AuthError, "authentication rejected").into()
-        }
-
+    ) -> (result: Result<Vec<Attribute>, ServiceError>)
+        ensures
+            // The token continues the login that the actor carries, and the claims are what it says.
+            result matches Ok(claims) ==> renews_login(*actor, *psnap, *blob, claims@),
+    {
         // The provider must be declared by the pinned snapshot AND be the
         // same trusted service that admitted the actor (its stamped
         // user.zpr.authority). A renewal presented to any other provider is a
         // credential rejection, not a parameter error: the blob's issuer is
         // attacker-supplied bytes and is neither logged nor echoed.
-        let Some(svc) = psnap.oidc_service_for_issuer(&blob.issuer) else {
-            warn!(target: CC, "reauth blob names an issuer with no declared trusted service");
-            return Err(reject());
+        let Some(svc) = psnap.oidc_service_for_issuer(blob.issuer.as_str()) else {
+            return Err(conn_log::renewal_refused("the login's issuer has no declared trusted service"));
         };
-        let vouched_here = actor
-            .get_attribute(key::USER_AUTHORITY)
-            .and_then(|a| a.get_single_value().ok())
-            .is_some_and(|authority| authority == svc.id());
-        if !vouched_here {
-            info!(target: CC, "reauth rejected: provider '{}' did not admit this actor", svc.id());
-            return Err(reject());
+        if !holds_value(actor, key::USER_AUTHORITY, svc.id()) {
+            return Err(conn_log::renewal_refused("the login's provider did not admit this actor"));
         }
         let now = SystemTime::now();
-        let fresh = actor
-            .get_zpr_addr()
-            .is_some_and(|addr| freshness.claims_are_fresh(addr, svc.id()));
+        let fresh = match actor.get_zpr_addr() {
+            Some(addr) => freshness.claims_are_fresh(addr, svc.id()),
+            None => false,
+        };
         let Some(anchors) = current_oidc_session(actor, svc.id(), fresh, now) else {
-            info!(target: CC, "reauth rejected: the actor holds no current session of provider '{}'", svc.id());
-            return Err(reject());
+            return Err(conn_log::renewal_refused("the actor holds no current session of the login's provider"));
         };
 
         // Validate under SessionBound: only the nonce equality is skipped —
         // same JWKS refresh-and-retry and same `ErrorCode` classification as
         // the connect path.
-        let mut result = validate_id_token(
-            &blob.id_token,
-            &svc.keys().current(),
-            &svc.params(),
-            NonceExpectation::SessionBound,
-            now,
-        );
-        if matches!(
-            result,
-            Err(OidcError::UnknownKid(_)) | Err(OidcError::NoKeys)
-        ) {
-            if let Err(e) = svc.keys().refresh_coalesced().await {
-                warn!(target: CC, "JWKS refresh after validation failure failed for provider '{}': {e}", svc.id());
-            }
-            result = validate_id_token(
-                &blob.id_token,
-                &svc.keys().current(),
-                &svc.params(),
-                NonceExpectation::SessionBound,
-                now,
-            );
-        }
-        let token = match result {
-            Ok(token) => token,
-            Err(err) => {
-                // The OidcError detail carries claim names, never values (zipline#8),
-                // so it is safe to log -- but not to send.
-                info!(target: CC, "reauth token rejected for provider '{}': {err}", svc.id());
-                let api = match err {
-                    OidcError::NoKeys => ApiResponseError::new(
-                        ErrorCode::TemporarilyUnavailable,
-                        "identity provider keys unavailable",
-                        config::OIDC_NO_KEYS_RETRY_SECS,
-                    ),
-                    OidcError::Signature(_) | OidcError::UnknownKid(_) => {
-                        ApiResponseError::new_code_msg(
-                            ErrorCode::InvalidSignature,
-                            "token validation failed",
-                        )
-                    }
-                    OidcError::Rejected(_) => ApiResponseError::new_code_msg(
-                        ErrorCode::AuthError,
-                        "authentication rejected",
-                    ),
-                };
-                return Err(api.into());
-            }
-        };
+        let token = renewal_token(&svc, blob, now).await?;
+        let (sub, auth_time, iat) = token_facts(&token);
 
         // Session binding: the token's subject must be the admitted subject
         // this actor carries (its mapped sub attribute), and the token must
@@ -1160,57 +1188,43 @@ impl ConnectionControl {
         // subject as the session's subject anchor (an attribute enrichment
         // cannot replace), the same `auth_time`, a newer `iat`.
         let Some(sub_key) = svc.mapped_sub_key() else {
-            info!(target: CC, "reauth rejected: provider '{}' maps no sub claim", svc.id());
-            return Err(reject());
+            return Err(conn_log::renewal_refused("the login's provider maps no sub claim"));
         };
-        let sub_matches_actor = actor
-            .get_attribute(&sub_key)
-            .and_then(|a| a.get_single_value().ok())
-            .is_some_and(|actor_sub| actor_sub == token.sub);
-        if !sub_matches_actor {
-            info!(target: CC, "reauth rejected: token sub does not match the actor's admitted sub");
-            return Err(reject());
+        if !holds_value(actor, sub_key.as_str(), sub) {
+            return Err(conn_log::renewal_refused("the token's sub is not the actor's admitted sub"));
         }
-        if anchors.sub != token.sub {
-            info!(target: CC, "reauth rejected: token sub does not match the session's subject");
-            return Err(reject());
+        if anchors.sub.as_str() != sub {
+            return Err(conn_log::renewal_refused("the token's sub is not the session's subject"));
         }
-        let (admitted_auth_time, admitted_iat) = (anchors.auth_time, anchors.iat);
-
         // Replay guard: the renewal token must be minted strictly after the
         // one that produced the actor's session state.
-        if token.iat <= admitted_iat {
-            info!(target: CC, "reauth rejected: token iat is not newer than the admitted iat");
-            return Err(reject());
+        if unix_secs(iat) <= anchors.iat {
+            return Err(conn_log::renewal_refused("the token's iat is not newer than the admitted iat"));
         }
         // Same login session: a token from a NEW authentication event is not
         // a renewal — the endpoint must reconnect.
-        if token.auth_time != admitted_auth_time {
-            info!(target: CC, "reauth rejected: token auth_time differs from the admitted session");
-            return Err(reject());
+        if unix_secs(auth_time) != anchors.auth_time {
+            return Err(conn_log::renewal_refused("the token's auth_time differs from the admitted session"));
         }
 
         // Dual-clock renewal (zipline#42): the window restarts from the fresh
         // iat, capped by the fixed per-login session ceiling. A ceiling (or
         // window) already passed is a clean rejection — the cue to tear down.
-        let expires = compute_authority_expiry(
-            token.iat,
-            svc.session_ceiling(token.auth_time),
-            svc.lifetime(),
-        );
+        let expires = compute_authority_expiry(iat, svc.session_ceiling(auth_time), svc.lifetime());
         if expires <= now {
-            info!(target: CC, "reauth rejected for provider '{}': renewed expiry is not in the future", svc.id());
-            return Err(reject());
+            return Err(conn_log::renewal_refused("the renewed expiry is not in the future"));
         }
 
         // Rebuild the user-namespace outcome under the renewed expiry,
         // exactly as the connect arm does.
-        Self::oidc_outcome(&svc, &token, expires)
+        let claims = Self::oidc_outcome(&svc, &token, expires)?;
+        proof { assert(renews_login_by(*actor, *psnap, *blob, claims@, *svc, token, instant(now))); }
+        Ok(claims)
     }
 
     /// Renew one SS (bootstrap RSA) device authentication (zipline#120): the
     /// counterpart of [Self::reauthenticate_oidc_blob] for the device
-    /// namespace. Reuses [Self::authenticate_ss_blob] against the pinned
+    /// namespace. Reuses [authenticate_device] against the pinned
     /// snapshot's bootstrap key, with the reauth-specific checks from the
     /// zipline#118 plan's *Decisions*:
     ///
@@ -1218,9 +1232,10 @@ impl ConnectionControl {
     ///   bootstrap-authenticated device has an SS renewal semantics);
     /// - `ssb.cn` equals the actor's AUTHENTICATED CN — a valid blob for a
     ///   different device never renews this actor;
-    /// - `|now − ssb.timestamp| ≤ MAX_CLOCK_SKEW_SECS` (180 s) — enforced
-    ///   inside [Self::authenticate_ss_blob] since zipline#137, the single
-    ///   skew check for every SS path. There is no
+    /// - the CN is not on the denylist (zipline#136): a revoked bootstrap
+    ///   root never renews;
+    /// - `|now − ssb.timestamp| ≤ MAX_CLOCK_SKEW_SECS` (180 s), the single
+    ///   skew check for every SS path (zipline#137). There is no
     ///   monotonic-timestamp rule: freshness comes from the node-minted,
     ///   HMAC'd challenge, and only the docking node could replay
     ///   (SECURITY_MODEL Case 2);
@@ -1228,68 +1243,363 @@ impl ConnectionControl {
     ///   CN — a key removed from policy (the bootstrap revocation path) or
     ///   rotated fails here.
     ///
-    /// Every failure is the same generic `AuthError` as OIDC's `reject()`, so
+    /// Every failure is the same generic `AuthError` as a refused OIDC renewal, so
     /// a probing caller learns only "rejected"; the classified detail goes to
     /// the log. On success the outcome re-stamps the far-future bootstrap
     /// device authority (zipline#119) and the authenticated CN, exactly as
     /// the connect arm does.
     pub(crate) fn reauthenticate_ss_blob(
         &self,
+        asm: &Assembly,
         psnap: &PolicySnapshot,
         actor: &Actor,
         ssb: &SelfSignedBlob,
-    ) -> Result<Vec<Attribute>, ServiceError> {
-        /// The uniform credential rejection: `authError`, generic message,
-        /// nothing echoed — same shape as the OIDC arm's `reject()`.
-        fn reject() -> ServiceError {
-            ApiResponseError::new_code_msg(ErrorCode::AuthError, "authentication rejected").into()
-        }
-
+    ) -> (result: Result<Vec<Attribute>, ServiceError>)
+        ensures
+            // The blob proves the actor's own device again, and that is all that the claims say.
+            result matches Ok(claims) ==> renews_device(*actor, *psnap, *ssb, claims@),
+    {
         // Only a bootstrap-admitted device authority is renewable by an SS
-        // blob (the exact-set check in reauthorize_actor already required
-        // SOME device authority; this pins the method).
-        let bootstrap_admitted = actor
-            .get_attribute(key::DEVICE_AUTHORITY)
-            .and_then(|a| a.get_single_value().ok())
-            .is_some_and(|method| method == key::AUTHORITY_METHOD_BOOTSTRAP);
-        if !bootstrap_admitted {
-            info!(target: CC, "SS reauth rejected: the actor's device authority is not bootstrap");
-            return Err(reject());
+        // blob (the exact-set check already required SOME device authority;
+        // this pins the method).
+        if !holds_value(actor, key::DEVICE_AUTHORITY, key::AUTHORITY_METHOD_BOOTSTRAP) {
+            return Err(conn_log::renewal_refused("the actor's device authority is not bootstrap"));
         }
-
         // The blob must renew THIS actor's device identity: its CN is the
         // authenticated CN the bootstrap connect established.
         let Some(actor_cn) = actor.get_cn() else {
-            info!(target: CC, "SS reauth rejected: actor has no authenticated cn");
-            return Err(reject());
+            return Err(conn_log::renewal_refused("the actor has no authenticated cn"));
         };
-        if actor_cn != ssb.cn {
-            info!(target: CC, "SS reauth rejected: blob cn does not match the actor's cn");
-            return Err(reject());
+        if actor_cn != ssb.cn.as_str() {
+            return Err(conn_log::renewal_refused("the blob's cn is not the actor's cn"));
+        }
+        // The connect arm's classified errors collapse to the generic
+        // rejection on the reauth path.
+        let claimed = vec![stamp(key::CN, actor_cn)];
+        let policy = psnap.policy_arc();
+        match authenticate_device(self, asm, &policy, ssb, claimed.as_slice()) {
+            Ok(claims) => Ok(claims),
+            Err(why) => Err(conn_log::device_renewal_refused(why)),
+        }
+    }
+}
+
+/// Whether the actor holds the attribute `key` with exactly this value.
+fn holds_value(actor: &Actor, key: &str, value: &str) -> (holds: bool)
+    ensures holds == holds_only(attrs(*actor), key@, value@),
+{
+    match actor.get_attribute(key) {
+        Some(attr) => attr.is_single_value(value),
+        None => false,
+    }
+}
+
+/// Validate the token of a renewal ([ConnectionControl::validated_token]). Its
+/// nonce is not checked: the caller binds it to the session instead.
+// TRUSTED: the JWT library checks the token's signature, issuer, audience and expiry, and `validate_id_token` the rest but
+// the nonce; their tests are in oidc/.
+#[verifier::external_body]
+async fn renewal_token(svc: &OidcTrustedService, blob: &OidcBlob, now: SystemTime) -> (result: Result<ValidatedToken, ServiceError>)
+    ensures result matches Ok(token) ==> token_proven(*svc, *blob, token),
+{
+    ConnectionControl::validated_token(svc, &blob.id_token, NonceExpectation::SessionBound, now).await
+}
+
+/// The token's subject, and when its login and the token itself were made.
+// TRUSTED: returns three fields.
+#[verifier::external_body]
+fn token_facts(token: &ValidatedToken) -> (facts: (&str, SystemTime, SystemTime))
+    ensures
+        facts.0@ == token_sub(*token),
+        instant(facts.1) == token_auth_time(*token),
+        instant(facts.2) == token_iat(*token),
+{
+    (&token.sub, token.auth_time, token.iat)
+}
+
+/// A claim that the service `source` vouches for until `expires`.
+// TRUSTED: builds the attribute from its arguments; test_vouched_claim checks each field.
+#[verifier::external_body]
+fn vouched_claim(source: &str, key: &str, value: &str, expires: SystemTime) -> (claim: Attribute)
+    ensures
+        attr_source(claim) == source@,
+        attr_key(claim) == key@,
+        is_only_value(claim, value@),
+        attr_expires(claim) == instant(expires),
+{
+    AttributeSource::new(source).builder(key).expires(expires).value(value)
+}
+
+/// The blobs of a `reauthorize` by the identity namespace each renews: SS =
+/// device, OIDC = user. At most one blob per namespace (K3); AC is legacy and
+/// cannot connect, so it cannot renew either.
+fn blobs_by_namespace(blobs: Vec<AuthBlob>) -> (result: Result<(Option<SelfSignedBlob>, Option<OidcBlob>), ServiceError>)
+    ensures
+        // At least one blob, at most one for the device and one for the user, and no other kind.
+        result matches Ok((device, user)) ==> right_blobs(blobs@, device, user),
+{
+    let ghost given = blobs@;
+    if blobs.is_empty() {
+        return Err(param_error("reauthorize requires at least one auth blob"));
+    }
+    let mut device: Option<SelfSignedBlob> = None;
+    let mut user: Option<OidcBlob> = None;
+    for blob in it: blobs
+        invariant
+            it.seq() == given,
+            // The blobs so far are these, and no others.
+            is_blob_split(given.take(it.index() as int), device, user),
+    {
+        proof {
+            assert(given.take(it.index() + 1) =~= given.take(it.index() as int).push(given[it.index() as int]));
+            lemma_blob_split(given.take(it.index() as int), device, user, given[it.index() as int]);
+        }
+        match blob {
+            AuthBlob::SS(ssb) => {
+                if device.is_some() {
+                    return Err(param_error("duplicate device auth blob in reauthorize"));
+                }
+                device = Some(ssb);
+            }
+            AuthBlob::Oidc(ob) => {
+                if user.is_some() {
+                    return Err(param_error("duplicate user auth blob in reauthorize"));
+                }
+                user = Some(ob);
+            }
+            AuthBlob::AC(_) => return Err(param_error("reauthorize does not support ac blobs")),
+        }
+    }
+    proof { assert(given.take(given.len() as int) =~= given); }
+    Ok((device, user))
+}
+
+/// What a `reauthorize` request proved ([ConnectionControl::prove_renewal]).
+pub(crate) struct ProvenRenewal {
+    /// What the request does to the actor's `user` namespace.
+    pub(crate) change: UserNamespaceChange,
+    /// The claims the device's blob authenticated; none without one.
+    pub(crate) device: Vec<Attribute>,
+    /// The claims the user's blob authenticated; none without one.
+    pub(crate) user: Vec<Attribute>,
+}
+
+impl ConnectionControl {
+    /// Prove a `reauthorize` request on `actor`, the live actor at `zpr_addr`,
+    /// under one policy: who asks, what the blobs do to the actor
+    /// ([classify_user_namespace_change]), and every blob. A login's nonce is
+    /// left in `nonce`, reserved, whatever the outcome.
+    ///
+    /// ## Errors
+    /// Request-shape problems are `ParamError`, credential failures `AuthError`
+    /// or the code of the blob's arm ([Self::reauthorize_actor_as]).
+    #[allow(clippy::too_many_arguments)]
+    async fn prove_renewal<'a>(
+        &'a self,
+        asm: &Assembly,
+        psnap: &PolicySnapshot,
+        actor: &Actor,
+        zpr_addr: &IpAddr,
+        connect_via: &IpAddr,
+        caller_session: Option<&str>,
+        device_blob: Option<&SelfSignedBlob>,
+        user_blob: Option<&OidcBlob>,
+        nonce: &mut Option<Reservation<'a>>,
+    ) -> (result: Result<ProvenRenewal, ServiceError>)
+        ensures
+            // The caller may ask, the change is one it may make, and the blobs prove it.
+            result matches Ok(proven) ==> may_ask(*actor, *zpr_addr, *connect_via, text_of(caller_session))
+                && rightly_proven(proven, *actor, *psnap, *zpr_addr, *connect_via, device_blob, user_blob, *final(nonce)),
+    {
+        // A node's own actor carries no `zpr.connect_via` (it connected over
+        // VS-API, not through a dock); the calling node renewing ITSELF is
+        // bound by the node session that carries this call (zl-zipline#232).
+        let self_renewal = is_self_renewal(actor, zpr_addr, connect_via);
+        if self_renewal {
+            // A node renewing ITSELF must do so from its current handle (#63
+            // review): a handle minted under an earlier session that passed the
+            // liveness gate just before a reconnect must not act on the actor of
+            // the new session -- e.g. log out a user the new session logged in.
+            let current = match caller_session {
+                Some(session) => holds_value(actor, key::SESSION, session),
+                None => false,
+            };
+            if !current {
+                return Err(conn_log::renewal_refused("the calling handle's session is not the node's current one"));
+            }
+        } else if !docks_at(actor, connect_via) {
+            // The renewal target must be admitted through the calling node.
+            return Err(param_error("actor is not connected via the calling node"));
         }
 
-        // Clock-skew enforcement moved into authenticate_ss_blob (zipline#137):
-        // that single check now covers this path too, before signature work,
-        // and its failure collapses to the generic rejection below.
+        // Exact-set rule (K3), on CREDENTIAL-BACKED authorities only: the
+        // namespaces the blobs renew must equal the namespaces the actor
+        // holds a renewable credential arm for — every credential is
+        // re-proved, none silently dropped, none invented. A subset or
+        // superset is a caller bug. A `user.zpr.authority` synthesized from
+        // trusted-service enrichment ([derive_user_authority]) is excluded
+        // (PR #40 review, Codex P1): the device never presented an OIDC
+        // credential — the authority names a file or attribute-service store, not an OIDC
+        // provider — so demanding a user blob for it would make the actor's
+        // only valid renewal (its SS blob) permanently rejected after a
+        // policy update. Such authorities are recreated by re-enrichment
+        // once the credential-backed identity renews.
+        let user_authority = actor.get_attribute(key::USER_AUTHORITY);
+        let (backed, unknown) = match login_authority(psnap, actor) {
+            Some(provider) => (true, !freshness_of(asm).claims_are_fresh(zpr_addr, provider)),
+            None => (false, false),
+        };
+        let Some(change) = classify_user_namespace_change(
+            device_blob.is_some(),
+            user_blob.is_some(),
+            actor.get_attribute(key::DEVICE_AUTHORITY).is_some(),
+            backed,
+            user_authority.is_some(),
+            unknown,
+            self_renewal,
+        ) else {
+            return Err(param_error("reauthorize blobs must cover exactly the actor's credential-backed namespaces"));
+        };
 
-        // Signature against the PINNED snapshot's bootstrap key: key removed
-        // from policy or rotated fails here. The connect arm's classified
-        // errors collapse to the generic rejection on the reauth path.
-        let cn_claim = vec![Attribute::builder(key::CN).value(actor_cn)];
-        let authd = self
-            .authenticate_ss_blob(psnap.policy(), ssb, &cn_claim)
-            .map_err(|e| {
-                info!(target: CC, "SS reauth rejected: {e}");
-                reject()
-            })?;
+        // A login takes its nonce as soon as the request is classified, before
+        // either credential arm runs (#63 review): a login that then fails on
+        // its device proof or its token cannot retry the same nonce (the
+        // caller spends it at that verdict).
+        let login = matches!(change, UserNamespaceChange::Gain);
+        if login {
+            if let Some(blob) = user_blob {
+                *nonce = Some(self.consume_login_nonce(actor, zpr_addr, blob.nonce.as_str())?);
+            }
+        }
 
-        // Re-stamp the far-future bootstrap device authority (zipline#119),
-        // exactly as the connect arm does.
-        let mut renewed = vec![device_authority()];
-        renewed.extend(authd);
-        Ok(renewed)
+        let device = match device_blob {
+            Some(blob) => self.reauthenticate_ss_blob(asm, psnap, actor, blob)?,
+            None => Vec::new(),
+        };
+        let user = match user_blob {
+            Some(blob) => {
+                before_validation(zpr_addr).await;
+                let validated = if login {
+                    // A login (its nonce already reserved above): validate exactly as
+                    // the connect arm does; its nonce check binds the token to the
+                    // visa-service nonce.
+                    authenticate_user(self, psnap, blob).await
+                } else {
+                    self.reauthenticate_oidc_blob(psnap, freshness_of(asm), actor, blob).await
+                };
+                match validated {
+                    Ok(claims) => claims,
+                    Err(why) => return Err(superseded_or(asm, psnap, why)),
+                }
+            }
+            None => Vec::new(),
+        };
+        Ok(ProvenRenewal { change, device, user })
     }
 
+    /// Reserve a node's login nonce for a `user` namespace gain on its own
+    /// actor (zl-zipline#232). The nonce must have been issued by
+    /// [LoginNonceStore::mint] to exactly this actor in its current VS-API
+    /// session (`zpr.session`) and be unexpired. A nonce that fails this is
+    /// spent at once, and one another login holds is refused and left to it;
+    /// one that passes is reserved for the caller to spend ([Reservation]).
+    /// Every failure is the generic `AuthError` -- a probing caller learns
+    /// only "rejected"; the reason goes to the log.
+    fn consume_login_nonce(
+        &self,
+        actor: &Actor,
+        zpr_addr: &IpAddr,
+        nonce: &str,
+    ) -> (result: Result<Reservation<'_>, ServiceError>)
+        ensures
+            // The visa service issued the nonce to this actor in its current session; it was free and unexpired, and is now held.
+            result matches Ok(reserved) ==> login_nonce_held(reserved, *actor, *zpr_addr, nonce@),
+    {
+        let session = match actor.get_attribute(key::SESSION) {
+            Some(attr) if attr.get_value().len() == 1 => attr.get_value()[0].as_str(),
+            _ => return Err(conn_log::renewal_refused("the actor has no VS-API session generation")),
+        };
+        let now = SystemTime::now();
+        match login_nonces(self).consume(nonce, *zpr_addr, session, now) {
+            Some(reserved) => {
+                proof { assert(clock_read(instant(now)) && holds_only(attrs(*actor), key::SESSION@, session@)); }
+                Ok(reserved)
+            }
+            None => Err(conn_log::renewal_refused("the login's nonce was not issued to this actor session, expired, or is already used")),
+        }
+    }
+}
+
+/// The identity provider whose login gave the actor its user authority, if
+/// policy still declares it.
+fn login_authority<'a>(psnap: &PolicySnapshot, actor: &'a Actor) -> (provider: Option<&'a str>)
+    ensures text_of(provider) == login_backing(*psnap, attrs(*actor)),
+{
+    match actor.get_attribute(key::USER_AUTHORITY) {
+        Some(attr) if attr.get_value().len() == 1 && is_login_service(psnap, attr.get_value()[0].as_str()) => {
+            Some(attr.get_value()[0].as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Whether the actor docks at the node `via`.
+fn docks_at(actor: &Actor, via: &IpAddr) -> (docks: bool)
+    ensures docks == docks_via(attrs(*actor), *via),
+{
+    match actor.get_attribute(key::CONNECT_VIA) {
+        Some(attr) if attr.get_value().len() == 1 => {
+            matches!(parse_address(attr.get_value()[0].as_str()), Some(dock) if dock == *via)
+        }
+        _ => false,
+    }
+}
+
+/// The service's freshness state.
+// TRUSTED: returns a field.
+#[verifier::external_body]
+fn freshness_of(asm: &Assembly) -> &crate::freshness::Freshness {
+    &asm.freshness
+}
+
+/// The login nonces outstanding.
+// TRUSTED: returns a field.
+#[verifier::external_body]
+fn login_nonces(cc: &ConnectionControl) -> &LoginNonceStore {
+    &cc.login_nonces
+}
+
+/// Where a gated test waits before a login token is validated, and installs a
+/// policy meanwhile (zl-zipline#247). Does nothing in a release.
+// TRUSTED: changes nothing the proofs mention.
+#[verifier::external_body]
+async fn before_validation(_zpr_addr: &IpAddr) {
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        _zpr_addr,
+        crate::visareq_worker::race_gate::Point::BeforeReauthValidation,
+    )
+    .await;
+}
+
+/// `why`, or the error that has the node retry if an install superseded the
+/// policy the token was validated under.
+// TRUSTED: picks one of two errors, which no proof tells apart.
+#[verifier::external_body]
+fn superseded_or(asm: &Assembly, psnap: &PolicySnapshot, why: ServiceError) -> ServiceError {
+    if policy_superseded(asm, psnap) { policy_moved_error() } else { why }
+}
+
+/// The error for a request that has the wrong shape.
+// TRUSTED: builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn param_error(why: &str) -> ServiceError {
+    ApiResponseError::new_code_msg(ErrorCode::ParamError, why).into()
+}
+
+} // verus!
+
+impl ConnectionControl {
     /// The whole VSAPI `reauthorize` operation (zipline#43, widened by
     /// zipline#120 to contract K3): resolve the live actor behind `zpr_addr`,
     /// renew EVERY authority it holds — one blob per namespace, the namespace
@@ -1370,48 +1680,7 @@ impl ConnectionControl {
         caller_session: Option<&str>,
         nonce: &mut Option<Reservation<'a>>,
     ) -> Result<Actor, ServiceError> {
-        if blobs.is_empty() {
-            return Err(ApiResponseError::new_code_msg(
-                ErrorCode::ParamError,
-                "reauthorize requires at least one auth blob",
-            )
-            .into());
-        }
-
-        // Group the blobs by the identity namespace each arm renews: SS =
-        // device, OIDC = user. At most one blob per namespace (K3); AC is
-        // legacy and cannot connect, so it cannot renew either.
-        let mut ss_blob: Option<SelfSignedBlob> = None;
-        let mut oidc_blob: Option<OidcBlob> = None;
-        for blob in blobs {
-            match blob {
-                AuthBlob::SS(ssb) => {
-                    if ss_blob.replace(ssb).is_some() {
-                        return Err(ApiResponseError::new_code_msg(
-                            ErrorCode::ParamError,
-                            "duplicate device auth blob in reauthorize",
-                        )
-                        .into());
-                    }
-                }
-                AuthBlob::Oidc(ob) => {
-                    if oidc_blob.replace(ob).is_some() {
-                        return Err(ApiResponseError::new_code_msg(
-                            ErrorCode::ParamError,
-                            "duplicate user auth blob in reauthorize",
-                        )
-                        .into());
-                    }
-                }
-                AuthBlob::AC(_) => {
-                    return Err(ApiResponseError::new_code_msg(
-                        ErrorCode::ParamError,
-                        "reauthorize does not support ac blobs",
-                    )
-                    .into());
-                }
-            }
-        }
+        let (device_blob, user_blob) = blobs_by_namespace(blobs)?;
 
         // The preparation -- classifying the request, validating the blobs
         // and the policy re-run with its trusted-service fetch -- reads the
@@ -1432,9 +1701,8 @@ impl ConnectionControl {
         let vouched = asm.freshness.validations(&zpr_addr);
         let loaded = asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await?;
 
-        // The renewal target must be a live actor admitted through the
-        // calling node. An unknown address or one behind a different node is
-        // a protocol error, not a credential rejection.
+        // The renewal target must be a live actor. An unknown address is a
+        // protocol error, not a credential rejection.
         let Some(actor) = loaded else {
             return Err(ApiResponseError::new_code_msg(
                 ErrorCode::ParamError,
@@ -1442,136 +1710,33 @@ impl ConnectionControl {
             )
             .into());
         };
-        // A node's own actor carries no `zpr.connect_via` (it connected over
-        // VS-API, not through a dock); the calling node renewing ITSELF is
-        // bound by the node session that carries this call (zl-zipline#232).
         let self_renewal = is_self_renewal(&actor, &zpr_addr, connect_via);
-        // A node renewing ITSELF must do so from its current handle (#63
-        // review): a handle minted under an earlier session that passed the
-        // liveness gate just before a reconnect must not act on the actor of
-        // the new session -- e.g. log out a user the new session logged in.
-        if self_renewal {
-            let loaded_session = actor
-                .get_attribute(key::SESSION)
-                .and_then(|a| a.get_single_value().ok());
-            if caller_session.is_none() || loaded_session.as_deref() != caller_session {
-                info!(target: CC, "self-renewal of {zpr_addr} refused: the calling handle's session is not the node's current one");
-                return Err(ApiResponseError::new_code_msg(
-                    ErrorCode::AuthError,
-                    "authentication rejected",
-                )
-                .into());
-            }
-        }
-        let via_matches = actor
-            .get_attribute(key::CONNECT_VIA)
-            .and_then(|a| a.get_single_value().ok())
-            .is_some_and(|via| via == connect_via.to_string());
-        if !self_renewal && !via_matches {
-            return Err(ApiResponseError::new_code_msg(
-                ErrorCode::ParamError,
-                "actor is not connected via the calling node",
-            )
-            .into());
-        }
 
         // One coherent policy view for the whole renewal (PR #6 review):
         // blob validation and re-authorization read this snapshot, so a
         // concurrent policy update cannot admit a credential under one
-        // revision and authorize it under another. Read before the exact-set
-        // check below, which resolves credential-backedness against it.
+        // revision and authorize it under another.
         // The fetch's position is read first: the renewal's credentials and
         // its trusted-service fetch are as of it (`crate::freshness`).
         let fetched_at = asm.journal.applied();
         let psnap = asm.policy_mgr.get_current_snapshot();
 
-        // Exact-set rule (K3), on CREDENTIAL-BACKED authorities only: the
-        // namespaces the blobs renew must equal the namespaces the actor
-        // holds a renewable credential arm for — every credential is
-        // re-proved, none silently dropped, none invented. A subset or
-        // superset is a caller bug. A `user.zpr.authority` synthesized from
-        // trusted-service enrichment ([derive_user_authority]) is excluded
-        // (PR #40 review, Codex P1): the device never presented an OIDC
-        // credential — the authority names a file or attribute-service store, not an OIDC
-        // provider — so demanding a user blob for it would make the actor's
-        // only valid renewal (its SS blob) permanently rejected after a
-        // policy update. Such authorities are recreated by re-enrichment
-        // once the credential-backed identity renews.
-        let actor_has_device = actor.get_attribute(key::DEVICE_AUTHORITY).is_some();
-        let credential_authority = actor
-            .get_attribute(key::USER_AUTHORITY)
-            .and_then(|a| a.get_single_value().ok())
-            .filter(|authority| psnap.declares_oidc_service(authority));
-        let user_credential_backed = credential_authority.is_some();
-        let user_claims_unknown = credential_authority
-            .is_some_and(|authority| !asm.freshness.claims_are_fresh(&zpr_addr, authority));
-        let actor_has_user_authority = actor.get_attribute(key::USER_AUTHORITY).is_some();
-        let Some(user_change) = classify_user_namespace_change(
-            ss_blob.is_some(),
-            oidc_blob.is_some(),
-            actor_has_device,
-            user_credential_backed,
-            actor_has_user_authority,
-            user_claims_unknown,
-            self_renewal,
-        ) else {
-            return Err(ApiResponseError::new_code_msg(
-                ErrorCode::ParamError,
-                "reauthorize blobs must cover exactly the actor's credential-backed namespaces",
-            )
-            .into());
-        };
-
-        // A login takes its nonce as soon as the request is classified, before
-        // either credential arm runs (#63 review): a login that then fails on
-        // its device proof or its token cannot retry the same nonce (the
-        // caller spends it at that verdict).
-        if user_change == UserNamespaceChange::Gain
-            && let Some(ob) = &oidc_blob
-        {
-            *nonce = Some(self.consume_login_nonce(&actor, &zpr_addr, &ob.nonce)?);
-        }
-
-        let mut outcomes: Vec<Vec<Attribute>> = Vec::new();
-        if let Some(ssb) = &ss_blob {
-            // A revoked bootstrap root never renews (zipline#136): denylist
-            // check before the blob checks, same uniform rejection.
-            if let Err(e) = Self::check_bootstrap_denylist(&asm, &ssb.cn) {
-                info!(target: CC, "SS reauth rejected: {e}");
-                return Err(ApiResponseError::new_code_msg(
-                    ErrorCode::AuthError,
-                    "authentication rejected",
-                )
-                .into());
-            }
-            outcomes.push(self.reauthenticate_ss_blob(&psnap, &actor, ssb)?);
-        }
-        if let Some(ob) = &oidc_blob {
-            // Test seam (zl-zipline#247): a gated test parks here, before the
-            // OIDC validation, and installs a policy meanwhile. Compiled out
-            // of release.
-            #[cfg(test)]
-            crate::visareq_worker::race_gate::pause_if_gated(
+        let proven = self
+            .prove_renewal(
+                &asm,
+                &psnap,
+                &actor,
                 &zpr_addr,
-                crate::visareq_worker::race_gate::Point::BeforeReauthValidation,
+                connect_via,
+                caller_session,
+                device_blob.as_ref(),
+                user_blob.as_ref(),
+                nonce,
             )
-            .await;
-            let validated = if user_change == UserNamespaceChange::Gain {
-                // A login (its nonce already spent above): validate exactly as
-                // the connect arm does; its nonce check binds the token to the
-                // visa-service nonce.
-                self.authenticate_oidc_blob(&psnap, ob).await
-            } else {
-                self.reauthenticate_oidc_blob(&psnap, &asm.freshness, &actor, ob)
-                    .await
-            };
-            match validated {
-                Ok(outcome) => outcomes.push(outcome),
-                // Validated against a superseded provider configuration.
-                Err(_) if policy_superseded(&asm, &psnap) => return Err(policy_moved_error()),
-                Err(e) => return Err(e),
-            }
-        }
+            .await?;
+        let user_change = proven.change;
+        let mut outcomes = proven.device;
+        outcomes.extend(proven.user);
 
         // Rebuild the authenticated claim set: everything the actor already
         // carries, minus what policy re-stamps ([key::ROLE], [key::SERVICES],
@@ -1590,11 +1755,10 @@ impl ConnectionControl {
         // assigned it at connect, and reauth never re-allocates it.
         let renewed_sources: Vec<String> = outcomes
             .iter()
-            .flatten()
             .map(|a| a.get_source().to_string())
             .filter(|s| s != libeval::attribute::SOURCE_ZPR)
             .collect();
-        let renewed_keys: Vec<&str> = outcomes.iter().flatten().map(|a| a.get_key()).collect();
+        let renewed_keys: Vec<&str> = outcomes.iter().map(|a| a.get_key()).collect();
         //
         // A logout (Drop) carries over ONLY internal-source attributes and
         // nothing in the `user.` namespace: a trusted service may have vended
@@ -1613,9 +1777,7 @@ impl ConnectionControl {
             })
             .cloned()
             .collect();
-        for outcome in outcomes {
-            authd_claims.extend(outcome);
-        }
+        authd_claims.extend(outcomes);
 
         // Re-run policy under the same snapshot: a policy change since
         // connect is applied now, exactly as on a fresh connect. An
@@ -1781,39 +1943,6 @@ impl ConnectionControl {
             caller_session,
         )
         .await
-    }
-
-    /// Reserve a node's login nonce for a `user` namespace gain on its own
-    /// actor (zl-zipline#232). The nonce must have been issued by
-    /// [LoginNonceStore::mint] to exactly this actor in its current VS-API
-    /// session (`zpr.session`) and be unexpired. A nonce that fails this is
-    /// spent at once, and one another login holds is refused and left to it;
-    /// one that passes is reserved for the caller to spend ([Reservation]). Every failure is the generic `AuthError` -- a probing
-    /// caller learns only "rejected"; the reason goes to the log.
-    fn consume_login_nonce(
-        &self,
-        actor: &Actor,
-        zpr_addr: &IpAddr,
-        nonce: &str,
-    ) -> Result<Reservation<'_>, ServiceError> {
-        let reject = || -> ServiceError {
-            ApiResponseError::new_code_msg(ErrorCode::AuthError, "authentication rejected").into()
-        };
-        let Some(session) = actor
-            .get_attribute(key::SESSION)
-            .and_then(|a| a.get_single_value().ok())
-        else {
-            info!(target: CC, "login rejected for {zpr_addr}: actor has no VS-API session generation");
-            return Err(reject());
-        };
-        let Some(reserved) =
-            self.login_nonces
-                .consume(nonce, *zpr_addr, &session, SystemTime::now())
-        else {
-            info!(target: CC, "login rejected for {zpr_addr}: nonce not issued to this actor session, expired, or already used");
-            return Err(reject());
-        };
-        Ok(reserved)
     }
 
     /// Classify an `authorize_connection` failure on the REAUTH path for the
@@ -12628,6 +12757,294 @@ pub(crate) mod join_spots {
         }
     }
 
+
+    // ---- Renewals ----
+
+    // TRUSTED: test fixture; a node at this address, in this session of the VS-API.
+    #[verifier::external_body]
+    fn node_in_session(addr: IpAddr, session: &str) -> (actor: Actor)
+        ensures
+            is_node_actor(attrs(actor)), cached_addr(actor) == Some(addr),
+            holds_only(attrs(actor), key::SESSION@, session@),
+    {
+        let mut actor = actor_of(true, "node.zpr", Some(addr));
+        actor.add_attribute(stamp(key::SESSION, session)).unwrap();
+        actor
+    }
+
+    // TRUSTED: test fixture; an adapter that docks at the node `via`.
+    #[verifier::external_body]
+    fn docked_adapter(cn: &str, via: IpAddr) -> (actor: Actor)
+        ensures
+            !is_node_actor(attrs(actor)), actor_cn(attrs(actor)) == Some(cn@),
+            attrs(actor).contains_key(key::CONNECT_VIA@), address_in(first_text(attrs(actor)[key::CONNECT_VIA@])) == Some(via),
+    {
+        let mut actor = actor_of(false, cn, None);
+        actor.add_attribute(stamp(key::CONNECT_VIA, &via.to_string())).unwrap();
+        actor
+    }
+
+    // TRUSTED: test fixture; a service without a policy, and what a request reads there.
+    #[verifier::external_body]
+    async fn empty_service() -> (Arc<Assembly>, PolicySnapshot) {
+        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+        let psnap = asm.policy_mgr.get_current_snapshot();
+        (asm, psnap)
+    }
+
+    // TRUSTED: test fixture; two different addresses.
+    #[verifier::external_body]
+    fn two_addresses() -> (pair: (IpAddr, IpAddr))
+        ensures pair.0 != pair.1,
+    {
+        (address("fd5a:5052::7"), address("fd5a:5052::8"))
+    }
+
+    /// pdd_spot: a node renews its own actor only from its current session, and nobody renews an adapter of another node.
+    async fn spot_who_may_ask() {
+        proof { reveal_strlit("7"); reveal_strlit("8"); assert("7"@[0] != "8"@[0]); }
+        let (cc, (asm, psnap), (here, there)) = (control(), empty_service().await, two_addresses());
+        let node = node_in_session(here, "7");
+        let blob = unsigned("node.zpr", 1000);
+        let mut nonce = None;
+        let stale = cc.prove_renewal(&asm, &psnap, &node, &here, &here, Some("8"), Some(&blob), None, &mut nonce).await;
+        runtime_assert(stale.is_err());
+        let no_session = cc.prove_renewal(&asm, &psnap, &node, &here, &here, None, Some(&blob), None, &mut nonce).await;
+        runtime_assert(no_session.is_err());
+        let adapter = docked_adapter("a.zpr", here);
+        let elsewhere = cc.prove_renewal(&asm, &psnap, &adapter, &here, &there, Some("7"), Some(&blob), None, &mut nonce).await;
+        runtime_assert(elsewhere.is_err());
+    }
+
+    /// pdd_refute: a node doesn't renew its actor from a session that ended.
+    #[cfg(pdd_refute = "old_session_renews")]
+    async fn refute_old_session_renews() {
+        proof { reveal_strlit("7"); reveal_strlit("8"); assert("7"@[0] != "8"@[0]); }
+        let (cc, (asm, psnap), (here, _)) = (control(), empty_service().await, two_addresses());
+        let node = node_in_session(here, "7");
+        let blob = unsigned("node.zpr", 1000);
+        let mut nonce = None;
+        let stale = cc.prove_renewal(&asm, &psnap, &node, &here, &here, Some("8"), Some(&blob), None, &mut nonce).await;
+        runtime_assert(stale.is_ok()); // must fail: old_session_renews
+    }
+
+    /// pdd_spot: another device's blob renews nothing.
+    async fn spot_device_renews_only_itself() {
+        proof { reveal_strlit("a.zpr"); reveal_strlit("node.zpr"); }
+        let (cc, (asm, psnap)) = (control(), empty_service().await);
+        let actor = actor_of(false, "a.zpr", None);
+        runtime_assert(cc.reauthenticate_ss_blob(&asm, &psnap, &actor, &unsigned("node.zpr", 1000)).is_err());
+    }
+
+    /// pdd_refute: another device's blob doesn't renew the actor.
+    #[cfg(pdd_refute = "foreign_blob_renews")]
+    async fn refute_foreign_blob_renews() {
+        proof { reveal_strlit("a.zpr"); reveal_strlit("node.zpr"); }
+        let (cc, (asm, psnap)) = (control(), empty_service().await);
+        let actor = actor_of(false, "a.zpr", None);
+        runtime_assert(cc.reauthenticate_ss_blob(&asm, &psnap, &actor, &unsigned("node.zpr", 1000)).is_ok()); // must fail: foreign_blob_renews
+    }
+
+    /// pdd_spot: a request without a blob, or with two for the device, is refused.
+    #[test]
+    fn spot_one_blob_of_a_kind() {
+        runtime_assert(blobs_by_namespace(Vec::new()).is_err());
+        let blobs = vec![AuthBlob::SS(unsigned("a.zpr", 1000)), AuthBlob::SS(unsigned("a.zpr", 1000))];
+        let ghost given = blobs@;
+        proof { assert forall|b: AuthBlob| #[trigger] given.contains(b) implies b is SS by {} }
+        runtime_assert(blobs_by_namespace(blobs).is_err());
+    }
+
+    /// pdd_refute: a second blob for the device isn't dropped.
+    #[cfg(pdd_refute = "second_device_blob_dropped")]
+    #[test]
+    fn refute_second_device_blob_dropped() {
+        let blobs = vec![AuthBlob::SS(unsigned("a.zpr", 1000)), AuthBlob::SS(unsigned("a.zpr", 1000))];
+        runtime_assert(blobs_by_namespace(blobs).is_ok()); // must fail: second_device_blob_dropped
+    }
+
+    /// pdd_spot: only a node, on its own actor, may add or drop a user, and never without its device's blob.
+    #[test]
+    fn spot_who_changes_the_user() {
+        // An adapter with a device adds a user, and drops one.
+        let (added, dropped) = (
+            classify_user_namespace_change(true, true, true, false, false, false, false),
+            classify_user_namespace_change(true, false, true, true, true, false, false),
+        );
+        proof {
+            assert(added matches Some(change) ==> change is Keep || change is Gain || change is Drop);
+            assert(dropped matches Some(change) ==> change is Keep || change is Gain || change is Drop);
+        }
+        runtime_assert(added.is_none() && dropped.is_none());
+        // A node does, for itself.
+        runtime_assert(matches!(classify_user_namespace_change(true, true, true, false, false, false, true), Some(UserNamespaceChange::Gain)));
+        runtime_assert(matches!(classify_user_namespace_change(true, false, true, true, true, false, true), Some(UserNamespaceChange::Drop)));
+        // Not without its device's blob, and not while another user is logged in: that is a renewal.
+        runtime_assert(classify_user_namespace_change(false, true, true, false, false, false, true).is_none());
+        runtime_assert(matches!(classify_user_namespace_change(true, true, true, true, true, false, true), Some(UserNamespaceChange::Keep)));
+    }
+
+    /// pdd_refute: an adapter can't log a user in by a renewal.
+    #[cfg(pdd_refute = "adapter_gains_user")]
+    #[test]
+    fn refute_adapter_gains_user() {
+        let change = classify_user_namespace_change(true, true, true, false, false, false, false);
+        runtime_assert(matches!(change, Some(UserNamespaceChange::Gain))); // must fail: adapter_gains_user
+    }
+
+    // TRUSTED: test fixture; a provider's lifetime of an hour.
+    #[verifier::external_body]
+    fn an_hour() -> Duration {
+        Duration::from_secs(3600)
+    }
+
+    /// pdd_spot: a renewal never outlives the login's ceiling.
+    #[test]
+    fn spot_ceiling_holds() {
+        let (minted, ceiling) = (at(1000), at(1001));
+        let end = compute_authority_expiry(minted, Some(ceiling), an_hour());
+        runtime_assert(end <= ceiling);
+    }
+
+    /// pdd_refute: a renewal ends before the ceiling only if its lifetime does.
+    #[cfg(pdd_refute = "renewal_past_ceiling")]
+    #[test]
+    fn refute_renewal_past_ceiling() {
+        let (minted, ceiling) = (at(1000), at(1001));
+        let end = compute_authority_expiry(minted, Some(ceiling), an_hour());
+        runtime_assert(end > ceiling); // must fail: renewal_past_ceiling
+    }
+
+    /// pdd_spot: a credential of 60 that was minted at 100 ends at 160, or at the ceiling before that; at 100 if the clock
+    /// can't represent 160.
+    proof fn spot_credential_end()
+        ensures
+            representable(160) ==> credential_end(100, None, 60) == 160 && credential_end(100, Some(150), 60) == 150
+                && credential_end(100, Some(170), 60) == 160,
+            !representable(160) ==> credential_end(100, None, 60) == 100 && credential_end(100, Some(150), 60) == 100,
+    {
+    }
+
+    /// pdd_spot: what `renews_device` promises, spelled out.
+    proof fn spot_renews_device_says(actor: Actor, snapshot: PolicySnapshot, blob: SelfSignedBlob, claims: Seq<Attribute>)
+        requires renews_device(actor, snapshot, blob, claims),
+    {
+        assert(holds_only(attrs(actor), "device.zpr.authority"@, "zpr-bootstrap"@));
+        assert(attr_values(attrs(actor)[key::CN@])[0]@ == blob.cn@ && attrs(actor).contains_key(key::CN@));
+        assert(not_denylisted(blob.cn@) && bootstrap_signed(snapshot_policy(snapshot), blob));
+        assert(claims.len() == 2);
+        assert(attr_key(claims[0]) == key::DEVICE_AUTHORITY@ && attr_source(claims[0]) == "zpr"@);
+        assert(attr_key(claims[1]) == key::CN@ && is_only_value(claims[1], blob.cn@));
+    }
+
+    /// pdd_spot: what `renews_login` promises, spelled out.
+    proof fn spot_renews_login_says(
+        actor: Actor, snapshot: PolicySnapshot, blob: OidcBlob, claims: Seq<Attribute>,
+        provider: OidcTrustedService, token: ValidatedToken, now: int,
+    )
+        requires renews_login_by(actor, snapshot, blob, claims, provider, token, now),
+    {
+        let (held, id) = (attrs(actor), provider_id(provider));
+        let end = credential_end(token_iat(token), login_ceiling(provider, token_auth_time(token)), provider_lifetime(provider));
+        assert(clock_read(now) && now < end);
+        assert(provider_for(snapshot, blob.issuer@, provider));
+        assert(token_proven(provider, blob, token));
+        // The same provider and the same subject, twice.
+        assert(holds_only(held, "user.zpr.authority"@, id));
+        assert(subject_key(provider) is Some && holds_only(held, subject_key(provider)->0, token_sub(token)));
+        let sub = "zpr.session_sub."@ + id;
+        assert(holds_only(held, sub, token_sub(token)) && attr_source(held[sub]) == id && attr_expires(held[sub]) > now);
+        // The same login, by a later token.
+        let (login, minted) = ("zpr.session_auth_time."@ + id, "zpr.session_iat."@ + id);
+        assert(seconds_in(first_text(held[login])) == Some(epoch_secs(token_auth_time(token))));
+        assert(held.contains_key(login) && attr_source(held[login]) == id && attr_expires(held[login]) > now);
+        assert(seconds_in(first_text(held[minted])) is Some && seconds_in(first_text(held[minted]))->0 < epoch_secs(token_iat(token)));
+        assert(held.contains_key(minted) && attr_source(held[minted]) == id && attr_expires(held[minted]) > now);
+        // What the provider vouched for was not withdrawn.
+        assert(cached_addr(actor) is Some);
+        assert(exists|state: crate::freshness::State| #[trigger] freshness_was(state) && claims_stand(state, cached_addr(actor)->0, id));
+        // The claims.
+        assert forall|i: int| 0 <= i < claims.len() implies attr_source(#[trigger] claims[i]) == id && attr_expires(claims[i]) == end
+            && attr_key(claims[i]) != key::CN@ && attr_key(claims[i]) != key::DEVICE_AUTHORITY@
+            && (attr_key(claims[i]) == key::USER_AUTHORITY@ ==> is_only_value(claims[i], id)) by {
+            assert(provider_claim(claims[i], id, end));
+        }
+        assert(claims.len() >= 4 && attr_key(claims[0]) == key::USER_AUTHORITY@);
+        assert(attr_key(claims[1]) == sub && is_only_value(claims[1], token_sub(token)));
+        assert(attr_key(claims[2]) == login && attr_values(claims[2]).len() == 1);
+        assert(is_number_text(epoch_secs(token_auth_time(token)), first_text(claims[2])));
+        assert(attr_key(claims[3]) == minted && attr_values(claims[3]).len() == 1);
+        assert(is_number_text(epoch_secs(token_iat(token)), first_text(claims[3])));
+    }
+
+    /// pdd_spot: a token that renewed a login renews nothing on the actor that holds its claims, if the text of a number
+    /// reads as that number.
+    proof fn spot_token_renews_once(held: Map<Seq<char>, Attribute>, claims: Seq<Attribute>, provider: OidcTrustedService, token: ValidatedToken, now: int)
+        requires
+            records_login(claims, provider_id(provider), token),
+            held.contains_key(iat_record(provider_id(provider))), held[iat_record(provider_id(provider))] == claims[3],
+            forall|n: u64, text: Seq<char>| #[trigger] is_number_text(n, text) ==> seconds_in(text) == Some(n),
+        ensures !continues_login(held, provider, token, now),
+    {
+        assert(is_number_text(epoch_secs(token_iat(token)), first_text(claims[3])));
+    }
+
+    /// pdd_spot: what `rightly_proven` promises, spelled out for each change.
+    proof fn spot_rightly_proven_says(
+        proven: ProvenRenewal, actor: Actor, snapshot: PolicySnapshot, addr: IpAddr, via: IpAddr,
+        device: Option<&SelfSignedBlob>, user: Option<&OidcBlob>, nonce: Option<Reservation<'_>>,
+    )
+        requires rightly_proven(proven, actor, snapshot, addr, via, device, user, nonce),
+    {
+        let held = attrs(actor);
+        let (has_user, backing) = (held.contains_key(key::USER_AUTHORITY@), login_backing(snapshot, held));
+        assert(device is Some <==> held.contains_key(key::DEVICE_AUTHORITY@));
+        assert(device is Some ==> renews_device(actor, snapshot, *device->0, proven.device@));
+        assert(device is None ==> proven.device@ =~= Seq::<Attribute>::empty());
+        assert(user is None ==> proven.user@ =~= Seq::<Attribute>::empty());
+        // An adapter, or a node without its device's blob, only renews.
+        assert(addr != via || !is_node_actor(held) || device is None ==> proven.change is Keep);
+        if proven.change is Keep {
+            assert(user is Some <==> backing is Some);
+            assert(user is Some ==> renews_login(actor, snapshot, *user->0, proven.user@));
+            // A node that shows no login keeps no user.
+            assert(addr == via && is_node_actor(held) && device is Some && user is None ==> !has_user);
+        }
+        if proven.change is Gain {
+            assert(user is Some && nonce is Some);
+            assert(has_user ==> backing is Some && claims_withdrawn(addr, backing->0));
+            assert(exists|service: Seq<char>| login_proven(snapshot, *user->0, service));
+            assert(forall|i: int| 0 <= i < proven.user@.len() ==> login_claim(snapshot, *user->0, #[trigger] proven.user@[i]));
+            assert(login_nonce_held(nonce->0, actor, addr, user->0.nonce@));
+            // The nonce was issued to this actor, in the session it has.
+            assert(holds_nonce(nonce->0, user->0.nonce@));
+            let (state, session, now) = choose|state: crate::login_nonce::State, session: Seq<char>, now: int| #[trigger] nonces_were(state)
+                && #[trigger] clock_read(now) && #[trigger] holds_only(held, key::SESSION@, session)
+                && is_usable(state.nonces(), user->0.nonce@, addr, session, now);
+            let issued = state.nonces()[user->0.nonce@];
+            assert(state.nonces().contains_key(user->0.nonce@) && !issued.held && issued.expires >= now);
+            assert(issued.actor == addr && issued.session == attr_values(held["zpr.session"@])[0]@);
+        }
+        if proven.change is Drop {
+            assert(user is None && has_user);
+        }
+    }
+
+    /// pdd_spot: what `login_backing` and `may_ask` say, spelled out.
+    proof fn spot_who_stands_behind(actor: Actor, snapshot: PolicySnapshot, addr: IpAddr, via: IpAddr, session: Option<Seq<char>>) {
+        let held = attrs(actor);
+        let user = held["user.zpr.authority"@];
+        assert(login_backing(snapshot, held) is Some <==> held.contains_key("user.zpr.authority"@) && attr_values(user).len() == 1
+            && login_service(snapshot, attr_values(user)[0]@));
+        assert(login_backing(snapshot, held) matches Some(service) ==> service == attr_values(user)[0]@);
+        if may_ask(actor, addr, via, session) {
+            assert(addr == via && is_node_actor(held) ==> session is Some && holds_only(held, "zpr.session"@, session->0));
+            assert(addr != via || !is_node_actor(held) ==> held.contains_key("zpr.connect_via"@)
+                && attr_values(held["zpr.connect_via"@]).len() == 1
+                && address_in(attr_values(held["zpr.connect_via"@])[0]@) == Some(via));
+        }
+    }
+
     } // verus!
 
     const HERE: IpAddr = IpAddr::V6(config::VS_ZPR_ADDR);
@@ -12707,6 +13124,40 @@ pub(crate) mod join_spots {
             assert_eq!(parse_address(claim.get_single_value().unwrap()), Some(addr));
         }
         assert_eq!(parse_address("fd5a::g"), None);
+    }
+
+    #[tokio::test]
+    async fn run_renewal_spots() {
+        spot_who_may_ask().await;
+        spot_device_renews_only_itself().await;
+    }
+
+    #[test]
+    fn test_seconds_in() {
+        for secs in [0, 7, 1_800_000_000, u64::MAX] {
+            assert_eq!(parse_seconds(&secs.to_string()), Some(secs));
+        }
+        for text in ["", "-1", "7.5", "seven", "18446744073709551616"] {
+            assert_eq!(parse_seconds(text), None);
+        }
+    }
+
+    #[test]
+    fn test_vouched_claim() {
+        let claim = vouched_claim("google", "user.id", "42", at(1000));
+        assert_eq!((claim.get_source(), claim.get_key()), ("google", "user.id"));
+        assert_eq!(claim.get_single_value().unwrap(), "42");
+        assert_eq!(claim.get_expires(), at(1000));
+    }
+
+    #[test]
+    fn test_session_keys() {
+        assert_eq!(session_sub_key("google"), "zpr.session_sub.google");
+        assert_eq!(
+            session_auth_time_key("google"),
+            "zpr.session_auth_time.google"
+        );
+        assert_eq!(session_iat_key("google"), "zpr.session_iat.google");
     }
 
     #[test]

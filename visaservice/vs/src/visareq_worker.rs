@@ -687,7 +687,7 @@ fn distribute_in_background(asm: Arc<Assembly>, visawmd: VisaWithMetadata, reque
 // TRUSTED: the standard library's addition; test_later_contract in this file checks it. It panics if the sum is out of
 // range, which takes a `by` of billions of years: a lifetime read from outside needs a bound where it is read.
 #[verifier::external_body]
-fn later(time: SystemTime, by: Duration) -> (sum: SystemTime)
+pub(crate) fn later(time: SystemTime, by: Duration) -> (sum: SystemTime)
     ensures instant(sum) == instant(time) + nanos(by),
 {
     time + by

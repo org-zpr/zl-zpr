@@ -66,6 +66,7 @@ pub struct ValidatedToken {
 /// the connect arm cannot be constructed with checking off by accident
 /// (zipline#43 constraint: the two paths must not share a validation function
 /// that takes a "skip nonce" flag).
+#[derive(Clone, Copy)]
 pub enum NonceExpectation<'a> {
     /// Connect path: the token must carry exactly this nonce. Missing and
     /// mismatched are the same failure; the expected value is never echoed.
