@@ -24,9 +24,11 @@ use std::time::{Duration, SystemTime};
 use tracing::{debug, error, info, warn};
 
 use libeval::actor::{Actor, Role};
-use libeval::attribute::{Attribute, AttributeSource, key};
-use libeval::eval::EvalContext;
+use libeval::attribute::{Attribute, AttributeSource, key, stamp};
+use libeval::eval::{EvalContext, push_claims};
 use libeval::policy::Policy;
+#[cfg(verus_only)]
+use libeval::verus_specs::*;
 
 use zpr::vsapi_types::{
     ApiResponseError, AuthBlob, ChallengeAlg, Claim, ConnectRequest, ErrorCode, OidcBlob,
@@ -36,6 +38,7 @@ use zpr::vsapi_types::{
 use crate::assembly::Assembly;
 use crate::auth;
 use crate::config;
+use crate::conn_log;
 use crate::error::ServiceError;
 use crate::freshness::Enrichment;
 use crate::logging::targets::CC;
@@ -45,14 +48,22 @@ use crate::oidc::{
     NonceExpectation, OidcError, OidcTrustedService, ValidatedToken, validate_id_token,
 };
 use crate::policy_mgr::PolicySnapshot;
-use crate::trusted_services::{enrich, is_anchor};
+use crate::trusted_services::{enrich, is_credential_borne};
+#[cfg(verus_only)]
+use crate::verus_specs::*;
+use vstd::prelude::*;
 
 // TODO: move to libeval
 const CLASS_DEVICE: &str = "device";
 const CLASS_USER: &str = "user";
 const CLASS_SERVICE: &str = "service";
 
-pub(crate) const ATTR_KEY_VS_IDENT: &str = "zpr.vs.bootstrap.ident";
+verus! {
+
+/// The identity token the visa service puts on an actor.
+pub(crate) const ATTR_KEY_VS_IDENT: &'static str = "zpr.vs.bootstrap.ident";
+
+} // verus!
 
 /// Expiration window for every bootstrap (RSA-verified) `device.zpr.authority`
 /// stamp (zipline#119): bootstrap authentication does not expire, so every
@@ -79,33 +90,6 @@ fn vs_ident_expiration(actor: &Actor) -> SystemTime {
         .filter_map(|k| actor.get_attribute(k).map(|a| a.get_expires()))
         .min()
         .unwrap_or_else(|| SystemTime::now() + config::DEFAULT_AUTH_EXPIRATION)
-}
-
-/// Identity namespace one auth blob authenticates. A connection may present at most
-/// one blob per namespace (zipline#7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Namespace {
-    Device,
-    User,
-}
-
-impl std::fmt::Display for Namespace {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Namespace::Device => write!(f, "device"),
-            Namespace::User => write!(f, "user"),
-        }
-    }
-}
-
-/// What one successfully-validated auth blob contributes to the connection: the
-/// claims it authenticated and the identity namespace it covers (zipline#7).
-/// An OIDC blob's claims include its session state (the claims stamp and the
-/// session anchors), so they reach the actor in the same write as the claims.
-pub(crate) struct BlobOutcome {
-    pub(crate) authd: Vec<Attribute>,
-    #[allow(dead_code)] // read by the connect path's duplicate-namespace check
-    pub(crate) namespace: Namespace,
 }
 
 /// The `zpr.session` an actor carries, if any.
@@ -257,14 +241,22 @@ pub(crate) fn logout_without_reauthorization(actor: &Actor, policy: &Policy) -> 
     reduced
 }
 
+verus! {
+
 /// Whole seconds since the UNIX epoch of `t` (0 for a moment before it). The
 /// session anchors store a token's `auth_time` and `iat` this way; both are
 /// whole seconds in the token, so the value round-trips exactly.
-fn unix_secs(t: SystemTime) -> u64 {
+// TRUSTED: the standard library's arithmetic.
+#[verifier::external_body]
+fn unix_secs(t: SystemTime) -> (secs: u64)
+    ensures secs == epoch_secs(instant(t)),
+{
     t.duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+} // verus!
 
 /// The session anchors of an OIDC login, as read back from an actor
 /// ([current_oidc_session]).
@@ -361,8 +353,12 @@ pub(crate) fn compute_authority_expiry(
     }
 }
 
+verus! {
+
 /// The endpoint CN for logging/JWT purposes: the authenticated CN when a device blob
 /// verified one, else the (unauthenticated) claimed CN, else empty.
+// TRUSTED: names the endpoint in the log and in its token; no contract mentions it.
+#[verifier::external_body]
 fn authd_or_claimed_cn(authd_claims: &[Attribute], unauthd_claims: &[Attribute]) -> String {
     authd_claims
         .iter()
@@ -372,6 +368,8 @@ fn authd_or_claimed_cn(authd_claims: &[Attribute], unauthd_claims: &[Attribute])
         .unwrap_or_default()
         .to_string()
 }
+
+} // verus!
 
 #[derive(Debug, Serialize, Deserialize)]
 struct JwtClaims {
@@ -494,6 +492,8 @@ impl IdentIssuer {
     }
 }
 
+verus! {
+
 impl ConnectionControl {
     /// Perform node specific authentication and run the connect request through policy.
     /// If successful you get the approved node back, before its address is assigned:
@@ -522,7 +522,7 @@ impl ConnectionControl {
     /// claim. The node never supplies it (zl-zipline#264). With none, the node gets no
     /// claim.
     ///
-    pub async fn authenticate_node(
+    pub(crate) async fn authenticate_node(
         &self,
         asm: Arc<Assembly>,
         challenge_presented: &[u8],
@@ -531,55 +531,36 @@ impl ConnectionControl {
         challenge_response: &[u8],
         node_req_addr: IpAddr,
         a2a_dh_pubkey: Option<&PublicKey>,
-    ) -> Result<Approved, ServiceError> {
+    ) -> (result: Result<Approved, ServiceError>)
+        ensures
+            // Only a node gets in, and only one whose signed blob proves its CN and which policy admits.
+            result matches Ok(approved) ==> is_node_actor(attrs(approved.actor))
+                && exists|blob: SelfSignedBlob, asserted: Seq<Attribute>|
+                    is_blob_of(blob, cn@, challenge_presented@, timestamp, challenge_response@) && #[trigger] may_join(approved.actor, seq![AuthBlob::SS(blob)], asserted),
+    {
         // Massage this node authentication request into something that looks like a generic
         // adapter request.
-
-        let mut authd_claims: Vec<Attribute> = Vec::new();
-
-        if let Some(substrate_addr) = substrate_addr_for(&asm, &node_req_addr).await? {
-            authd_claims
-                .push(Attribute::builder(key::SUBSTRATE_ADDR).value(substrate_addr.to_string()));
-        }
-        match a2a_dh_pubkey.and_then(a2a_dh_pubkey_claim) {
-            Some(attr) => authd_claims.push(attr),
-            None => warn!(target: CC, "node {cn} sent no usable A2A DH public key"),
-        }
-
+        let connection = node_connection(&asm, &node_req_addr, cn, a2a_dh_pubkey).await?;
         let mut unauthd_claims: Vec<Attribute> = Vec::new();
-        unauthd_claims.push(Attribute::builder(key::ZPR_ADDR).value(node_req_addr.to_string()));
-        unauthd_claims.push(Attribute::builder(key::CN).value(cn.to_string()));
+        unauthd_claims.push(address_claim(&node_req_addr));
+        unauthd_claims.push(stamp(key::CN, cn));
 
-        let ss_blob = SelfSignedBlob {
-            alg: ChallengeAlg::RsaSha256Pkcs1v15,
-            challenge: challenge_presented.to_vec(),
-            cn: cn.to_string(),
-            timestamp,
-            signature: challenge_response.to_vec(),
-        };
+        let ss_blob = signed_blob(cn, challenge_presented, timestamp, challenge_response);
 
-        // Built-in RSA verification is the device authority
-        // (OIDC.md: the `<ns>.zpr.authority` invariant). Bootstrap
-        // authentication does not expire (zipline#119).
-        authd_claims.push(
-            Attribute::builder(key::DEVICE_AUTHORITY)
-                .expires_in(bootstrap_authority_expiration())
-                .value(key::AUTHORITY_METHOD_BOOTSTRAP),
-        );
-
-        let approved = self
-            .authenticate_zpr_entity_rsa(asm, &ss_blob, unauthd_claims, authd_claims, 0)
-            .await?;
+        let approved = self.authenticate_zpr_entity_rsa(asm, &ss_blob, unauthd_claims, connection, 0).await?;
 
         // We only let nodes in here.
         if !approved.actor.is_node() {
-            info!(target: CC, "connection not approved for cn {}: not a node", cn);
-            return Err(ServiceError::AuthenticationFailed("not authorized".into()));
+            conn_log::not_a_node(cn);
+            return Err(refused("not authorized"));
         }
-
         Ok(approved)
     }
+}
 
+} // verus!
+
+impl ConnectionControl {
     /// Test fixture: [Self::approve_adapter_or_node], then the address
     /// assignment a connect's plan makes (`journal::connect`), at once.
     #[cfg(test)]
@@ -610,7 +591,11 @@ impl ConnectionControl {
         let cn = approved.actor.get_cn().unwrap_or_default().to_string();
         Ok((Self::assign(&asm, approved, &cn, None).await?, enrichment))
     }
+}
 
+verus! {
+
+impl ConnectionControl {
     /// Confirm adapter/node authentication and then get policy approval,
     /// resulting in the approved actor if everything checks out: the work of
     /// an `authorizeConnect` before it is queued (`journal::connect`). The
@@ -622,153 +607,130 @@ impl ConnectionControl {
     /// This is used during a connection attempt to ZPR (as opposed to the VSAPI connection which right
     /// now is serviced by [ConnectionControl::authenticate_node]).
     ///
-    pub async fn approve_adapter_or_node(
+    pub(crate) async fn approve_adapter_or_node(
         &self,
         asm: Arc<Assembly>,
         req: ConnectRequest,
         connect_via: &IpAddr,
-    ) -> Result<Approved, ServiceError> {
+    ) -> (result: Result<Approved, ServiceError>)
+        ensures
+            // The blobs prove who the actor is, and policy admits it on what they prove.
+            result matches Ok(approved) ==> exists|asserted: Seq<Attribute>| #[trigger] may_join(approved.actor, req.blobs@, asserted),
+            // The visa service's own adapter gets in only at the visa service's address.
+            result matches Ok(approved) ==> vs_at_own_address(approved.actor),
+    {
+        let ghost requested = req.blobs@;
         if req.blobs.is_empty() {
-            return Err(ServiceError::Param(
-                "at least one auth blob is required".into(),
-            ));
+            return Err(no_blob());
         }
-
-        // Only a device (self-signed) blob carries a CN, so only a connect that
-        // presents one is required to claim it. A user-only login (OIDC blob, no
-        // bootstrap key) has no device identity at all and the node sends no CN
-        // claim for it; demanding one here would make user-only connects impossible.
-        // The claim is unauthenticated either way -- it is the validated blob, not
-        // the claim, that authenticates the CN.
-        if req.blobs.iter().any(|blob| matches!(blob, AuthBlob::SS(_))) {
-            check_required_claims(&req.claims, &[key::CN])?;
-        }
-
-        let scrubbed_claims = scrub_adapter_claims(req.claims)?;
-
         // The fetch's position, read before the policy, its trusted services
         // and the credentials are: every operation it covers is applied, an
         // install's published stores and a provider's flush included
         // (`crate::freshness`).
-        let fetched_at = asm.journal.applied();
-
-        let mut authd_claims = Vec::new();
-        authd_claims.push(Attribute::builder(key::CONNECT_VIA).value(connect_via.to_string()));
-        authd_claims
-            .push(Attribute::builder(key::SUBSTRATE_ADDR).value(req.substrate_addr.to_string()));
-        match a2a_dh_pubkey_claim(&req.a2a_dh_public_key) {
-            Some(attr) => authd_claims.push(attr),
-            None => warn!(target: CC, "adapter via {connect_via} sent no usable A2A DH public key"),
-        }
+        let fetched_at = applied(&asm);
+        let mut authd_claims = adapter_connection(&req, connect_via);
+        let dock_interface = req.dock_interface;
+        let blobs = req.blobs;
+        let asserted = asserted_claims(blobs.as_slice(), req.claims)?;
 
         // One coherent policy view for the whole operation: blob validation,
         // trusted-service lookups, and authorization all read this snapshot,
         // so a concurrent policy update cannot validate a credential under
         // one revision and authorize it under another (PR #6 review).
-        let psnap = asm.policy_mgr.get_current_snapshot();
+        let psnap = current_snapshot(&asm);
+        let policy = psnap.policy_arc();
 
         // Validate every presented blob (spec: presented-and-invalid fails the whole
-        // connection; absent is not a failure). Each arm authenticates one identity
-        // namespace and yields its authenticated claims; the first error aborts, and
-        // a repeated namespace is a protocol error.
-        let mut seen_namespaces: Vec<Namespace> = Vec::new();
-        for blob in &req.blobs {
-            let outcome = match blob {
-                AuthBlob::SS(ssb) => match ssb.alg {
-                    ChallengeAlg::RsaSha256Pkcs1v15 => {
-                        // A revoked bootstrap root never authenticates, even
-                        // while a stale policy still carries the key
-                        // (zipline#136). Checked before signature work: the
-                        // credential is administratively dead.
-                        Self::check_bootstrap_denylist(&asm, &ssb.cn)?;
-                        // Built-in RSA verification is the device authority
-                        // (OIDC.md: the `<ns>.zpr.authority` invariant).
-                        // Bootstrap authentication does not expire (zipline#119).
-                        let mut authd = vec![
-                            Attribute::builder(key::DEVICE_AUTHORITY)
-                                .expires_in(bootstrap_authority_expiration())
-                                .value(key::AUTHORITY_METHOD_BOOTSTRAP),
-                        ];
-                        authd.extend(self.authenticate_ss_blob(
-                            psnap.policy(),
-                            ssb,
-                            &scrubbed_claims,
-                        )?);
-                        BlobOutcome {
-                            authd,
-                            namespace: Namespace::Device,
-                        }
+        // connection; absent is not a failure). Each authenticates one identity
+        // namespace (device or user) and yields its authenticated claims; the first
+        // error aborts, and a repeated namespace is a protocol error (zipline#7).
+        let (mut device, mut user) = (false, false);
+        for i in 0..blobs.len()
+            invariant
+                blobs@ == requested,
+                snapshot_policy(psnap) == *policy,
+                // Each blob looked at so far is proven, and whether one is for the device or for the user is known.
+                forall|j: int| 0 <= j < i ==> blob_proven(psnap, #[trigger] blobs@[j]),
+                forall|j: int| 0 <= j < i ==> if (#[trigger] blobs@[j]) is SS { device } else { user },
+                forall|j: int, k: int| 0 <= j < k < i ==> ((#[trigger] blobs@[j]) is SS != (#[trigger] blobs@[k]) is SS),
+                // The claims so far are what they authenticate; a device's include its CN and authority.
+                all_authenticated(psnap, blobs@, authd_claims@),
+                forall|j: int| 0 <= j < i ==> has_device_claims(#[trigger] blobs@[j], authd_claims@),
+        {
+            let ghost before = authd_claims@;
+            match &blobs[i] {
+                AuthBlob::SS(blob) => {
+                    let proven = authenticate_device(self, &asm, &policy, blob, asserted.as_slice())?;
+                    if device {
+                        return Err(repeated("device"));
                     }
-                },
-                AuthBlob::AC(_acb) => {
-                    return Err(ServiceError::Internal(
-                        "external auth not yet supported".into(),
-                    ));
+                    device = true;
+                    push_claims(&mut authd_claims, proven.as_slice());
+                    proof {
+                        assert(blobs@[i as int] == AuthBlob::SS(*blob));
+                        lemma_device_claims(psnap, blobs@, i as int, *blob, before, proven@);
+                    }
                 }
+                AuthBlob::AC(_) => return Err(external_auth_unsupported()),
                 // A user login: validate the id_token offline against the declared
                 // provider and stamp the user authority (zipline#11).
-                AuthBlob::Oidc(oidc_blob) => self.authenticate_oidc_blob(&psnap, oidc_blob).await?,
-            };
-            if seen_namespaces.contains(&outcome.namespace) {
-                return Err(ServiceError::Param(format!(
-                    "duplicate {} authentication",
-                    outcome.namespace
-                )));
+                AuthBlob::Oidc(blob) => {
+                    let proven = authenticate_user(self, &psnap, blob).await?;
+                    if user {
+                        return Err(repeated("user"));
+                    }
+                    user = true;
+                    push_claims(&mut authd_claims, proven.as_slice());
+                    proof {
+                        assert(blobs@[i as int] == AuthBlob::Oidc(*blob));
+                        lemma_user_claims(psnap, blobs@, i as int, *blob, before, proven@);
+                    }
+                }
             }
-            seen_namespaces.push(outcome.namespace);
-            authd_claims.extend(outcome.authd);
+            proof {
+                assert forall|j: int| 0 <= j <= i implies has_device_claims(#[trigger] blobs@[j], authd_claims@) by {
+                    if j < i { lemma_device_claims_kept(blobs@[j], before, authd_claims@); }
+                }
+            }
         }
 
         // Test seam: a gated test parks here, after the blobs validated, and
-        // changes state meanwhile. Compiled out of release.
-        #[cfg(test)]
-        crate::visareq_worker::race_gate::pause_if_gated(
-            connect_via,
-            crate::visareq_worker::race_gate::Point::BeforeConnectAuthorization,
-        )
-        .await;
+        // changes state meanwhile.
+        blobs_validated(connect_via).await;
 
         // Every presented blob validated -- now run through policy.
-        let endpoint_cn = authd_or_claimed_cn(&authd_claims, &scrubbed_claims);
-        let mut approved = self
-            .approve_endpoint(
-                &asm,
-                &psnap,
-                &endpoint_cn,
-                scrubbed_claims,
-                authd_claims,
-                req.dock_interface,
-                fetched_at,
-            )
-            .await?;
-        let actor = &mut approved.actor;
-        self.ident.stamp(actor, &endpoint_cn)?;
+        let endpoint_cn = authd_or_claimed_cn(authd_claims.as_slice(), asserted.as_slice());
+        let ghost (authenticated, claimed) = (authd_claims@, asserted@);
+        let approved = self.approve_endpoint(
+            &asm, &psnap, endpoint_cn.as_str(), asserted, authd_claims, dock_interface, fetched_at,
+        ).await?;
+        let mut actor = approved.actor;
+        let ghost admitted = actor;
+        stamp_ident(self, &mut actor, endpoint_cn.as_str())?;
+        proof {
+            lemma_identified(actor, admitted, psnap, blobs@, authenticated, claimed);
+            assert(may_join(actor, requested, claimed));
+        }
 
         // Our own adapter connects late: the node self-authorizes it during bootstrap and
         // sends the real request once it has VSAPI access. Approval gave it
         // its own address, which no plan replaces with another.
-        if actor.get_cn() == Some(config::VS_CN) {
-            let vs_addr = IpAddr::V6(config::VS_ZPR_ADDR);
-            if actor.get_zpr_addr() != Some(&vs_addr) {
-                return Err(ServiceError::AuthenticationFailed(format!(
-                    "visa service adapter claimed address {:?}, expected {vs_addr}",
-                    actor.get_zpr_addr()
-                )));
+        if has_cn(&actor, config::VS_CN) {
+            let vs_addr = own_addr(&asm);
+            match actor.get_zpr_addr() {
+                Some(addr) if *addr == vs_addr => {}
+                elsewhere => return Err(vs_elsewhere(elsewhere, &vs_addr)),
             }
-            // The ordinary adapter path already stamped DEVICE_AUTHORITY with the
-            // bootstrap expiration; re-add it so the (single-valued) attribute is
-            // not duplicated. Both stamps share bootstrap_authority_expiration()
-            // since zipline#119.
-            actor.add_attribute(
-                Attribute::builder(key::DEVICE_AUTHORITY)
-                    .expires_in(bootstrap_authority_expiration())
-                    .value(key::AUTHORITY_METHOD_BOOTSTRAP),
-            )?;
         }
-
+        let approved = Approved { actor, addr_source: approved.addr_source, enrichment: approved.enrichment };
+        proof { assert(may_join(approved.actor, requested, claimed)); assert(requested == req.blobs@); }
         Ok(approved)
     }
+}
 
+} // verus!
+
+impl ConnectionControl {
     pub async fn authenticate_visa_service(
         &self,
         asm: Arc<Assembly>,
@@ -778,11 +740,7 @@ impl ConnectionControl {
 
         // The VS authenticates itself by construction; that is the device authority.
         // Bootstrap authentication does not expire (zipline#119).
-        authd_claims.push(
-            Attribute::builder(key::DEVICE_AUTHORITY)
-                .expires_in(bootstrap_authority_expiration())
-                .value(key::AUTHORITY_METHOD_BOOTSTRAP),
-        );
+        authd_claims.push(device_authority());
         // The VS authorizes itself: its own CN is authenticated by construction, so it
         // is promoted here (authorize_connection no longer promotes the CN).
         authd_claims.push(Attribute::builder(key::CN).value(config::VS_CN));
@@ -825,7 +783,11 @@ impl ConnectionControl {
     ) -> Result<Vec<Attribute>, ServiceError> {
         self.authenticate_ss_blob_at(policy, ssb, unauthd_claims, SystemTime::now())
     }
+}
 
+verus! {
+
+impl ConnectionControl {
     /// [Self::authenticate_ss_blob] with the verifier's clock injected. The
     /// production path always passes `SystemTime::now()`; the parameter exists
     /// so the skew-boundary test can pin `now` and deterministically tell the
@@ -838,63 +800,86 @@ impl ConnectionControl {
         ssb: &SelfSignedBlob,
         unauthd_claims: &[Attribute],
         now: SystemTime,
-    ) -> Result<Vec<Attribute>, ServiceError> {
-        {
-            // Make sure there is a CN attribute.
-            if !unauthd_claims.iter().any(|c| c.get_key() == key::CN) {
-                warn!(target: CC, "adapter auth blob missing cn claim");
-                return Err(ServiceError::AuthenticationFailed(
-                    "cn claim is required".into(),
-                ));
-            }
-            let claimed_cn = unauthd_claims
-                .iter()
-                .find(|c| c.get_key() == key::CN)
-                .unwrap()
-                .get_single_value()
-                .unwrap(); // ok becuase checked earlier
-
-            if claimed_cn != ssb.cn {
-                warn!(target: CC, "cn mismatch: claim '{}' != blob '{}'", claimed_cn, ssb.cn);
-                return Err(ServiceError::AuthenticationFailed(
-                    "cn mismatch between claim and blob".into(),
-                ));
-            }
+    ) -> (result: Result<Vec<Attribute>, ServiceError>)
+        ensures
+            // The CN counts as authenticated only if its bootstrap key in policy signed the blob, close to now.
+            result is Ok ==> device_proven(*policy, *ssb, instant(now)),
+            // It is the CN the peer claimed, and all that the blob authenticates.
+            result matches Ok(claims) ==> claims@.len() == 1 && is_cn_claim(claims@[0], ssb.cn@)
+                && claims_cn(unauthd_claims@, ssb.cn@),
+    {
+        let Some(claimed) = find_claim(unauthd_claims, key::CN) else {
+            conn_log::cn_claim_missing();
+            return Err(refused("cn claim is required"));
+        };
+        if !claimed.is_single_value(ssb.cn.as_str()) {
+            conn_log::cn_mismatch(claimed, ssb.cn.as_str());
+            return Err(refused("cn mismatch between claim and blob"));
         }
 
         // Clock-skew window on the blob timestamp (zipline#137): the single
         // enforcement point for every SS path. Checked before any signature
         // work; generic rejection, timestamp goes to the log only.
-        let now_secs = now
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if now_secs.abs_diff(ssb.timestamp) > config::MAX_CLOCK_SKEW_SECS {
-            info!(
-                target: CC,
-                "ss blob rejected for cn {}: timestamp outside the clock-skew window", ssb.cn
-            );
-            return Err(ServiceError::AuthenticationFailed(
-                "authentication rejected".into(),
-            ));
+        let now_secs = unix_secs(now);
+        let skew = if now_secs > ssb.timestamp { now_secs - ssb.timestamp } else { ssb.timestamp - now_secs };
+        if skew > config::MAX_CLOCK_SKEW_SECS {
+            conn_log::clock_skewed(ssb.cn.as_str());
+            return Err(refused("authentication rejected"));
         }
 
-        let pubkey = policy.get_bootstrap_key_by_cn(&ssb.cn).ok_or_else(|| {
-            ServiceError::AuthenticationFailed(format!("no key found in policy for cn {}", ssb.cn))
-        })?;
-
-        if !auth::verify_ss_blob_signature(&ssb.cn, ssb, pubkey)? {
-            info!(target: CC, "blob signature verification failed for cn {}", ssb.cn);
-            return Err(ServiceError::AuthenticationFailed(
-                "invalid signature".into(),
-            ));
+        if !signed_by_bootstrap_key(policy, ssb)? {
+            conn_log::signature_refused(ssb.cn.as_str());
+            return Err(refused("invalid signature"));
         }
 
         // The RSA blob signature verified against the bootstrap key policy binds to
         // this CN, so the CN is authenticated.
-        Ok(vec![Attribute::builder(key::CN).value(&ssb.cn)])
+        Ok(vec![stamp(key::CN, ssb.cn.as_str())])
     }
+}
 
+/// The first claim of `key`, if any.
+fn find_claim<'a>(claims: &'a [Attribute], key: &str) -> (found: Option<&'a Attribute>)
+    ensures
+        found matches Some(claim) ==> claims@.contains(*claim) && attr_key(*claim) == key@,
+        found is None ==> forall|i: int| 0 <= i < claims@.len() ==> attr_key(#[trigger] claims@[i]) != key@,
+{
+    for i in 0..claims.len()
+        invariant
+            // None of the claims looked at so far has the key.
+            forall|j: int| 0 <= j < i ==> attr_key(#[trigger] claims@[j]) != key@,
+    {
+        if claims[i].get_key() == key {
+            return Some(&claims[i]);
+        }
+    }
+    None
+}
+
+// TRUSTED: builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn refused(why: &str) -> ServiceError {
+    ServiceError::AuthenticationFailed(why.into())
+}
+
+/// Whether the bootstrap key that policy binds to the blob's CN signed the blob: its timestamp, CN and challenge.
+///
+/// ## Errors
+/// Policy has no key for the CN, or the key or signature can't be used.
+// TRUSTED: looks the key up by the CN and has OpenSSL check the signature.
+#[verifier::external_body]
+fn signed_by_bootstrap_key(policy: &Policy, ssb: &SelfSignedBlob) -> (result: Result<bool, ServiceError>)
+    ensures result matches Ok(true) ==> bootstrap_signed(*policy, *ssb),
+{
+    let pubkey = policy.get_bootstrap_key_by_cn(&ssb.cn).ok_or_else(|| {
+        ServiceError::AuthenticationFailed(format!("no key found in policy for cn {}", ssb.cn))
+    })?;
+    Ok(auth::verify_ss_blob_signature(&ssb.cn, ssb, pubkey)?)
+}
+
+} // verus!
+
+impl ConnectionControl {
     /// Verify one OIDC auth blob (zipline#11): resolve the declared provider by
     /// the blob's issuer (a selector, not a trust input -- client_id and
     /// allowed_domains always come from policy), validate the `id_token` offline
@@ -917,7 +902,7 @@ impl ConnectionControl {
         &self,
         psnap: &PolicySnapshot,
         blob: &OidcBlob,
-    ) -> Result<BlobOutcome, ServiceError> {
+    ) -> Result<Vec<Attribute>, ServiceError> {
         // Resolve the provider from the pinned snapshot, not the live ts_mgr
         // list, so validation cannot straddle a concurrent policy update
         // relative to the authorization step (PR #6 review).
@@ -1025,7 +1010,7 @@ impl ConnectionControl {
         svc: &Arc<OidcTrustedService>,
         token: &ValidatedToken,
         expires: SystemTime,
-    ) -> Result<BlobOutcome, ServiceError> {
+    ) -> Result<Vec<Attribute>, ServiceError> {
         let source = AttributeSource::new(svc.id());
         let mut authd = vec![
             source
@@ -1046,10 +1031,7 @@ impl ConnectionControl {
                 .value(unix_secs(token.iat).to_string()),
         ];
         authd.extend(svc.map_claims(token, expires)?);
-        Ok(BlobOutcome {
-            authd,
-            namespace: Namespace::User,
-        })
+        Ok(authd)
     }
 
     /// Renew one OIDC user authentication (zipline#43): validate the
@@ -1087,7 +1069,7 @@ impl ConnectionControl {
         freshness: &crate::freshness::Freshness,
         actor: &Actor,
         blob: &OidcBlob,
-    ) -> Result<BlobOutcome, ServiceError> {
+    ) -> Result<Vec<Attribute>, ServiceError> {
         /// The uniform session-binding rejection: `authError`, generic
         /// message, nothing echoed (a probing caller learns only "rejected").
         fn reject() -> ServiceError {
@@ -1256,7 +1238,7 @@ impl ConnectionControl {
         psnap: &PolicySnapshot,
         actor: &Actor,
         ssb: &SelfSignedBlob,
-    ) -> Result<BlobOutcome, ServiceError> {
+    ) -> Result<Vec<Attribute>, ServiceError> {
         /// The uniform credential rejection: `authError`, generic message,
         /// nothing echoed — same shape as the OIDC arm's `reject()`.
         fn reject() -> ServiceError {
@@ -1303,16 +1285,9 @@ impl ConnectionControl {
 
         // Re-stamp the far-future bootstrap device authority (zipline#119),
         // exactly as the connect arm does.
-        let mut outcome_authd = vec![
-            Attribute::builder(key::DEVICE_AUTHORITY)
-                .expires_in(bootstrap_authority_expiration())
-                .value(key::AUTHORITY_METHOD_BOOTSTRAP),
-        ];
-        outcome_authd.extend(authd);
-        Ok(BlobOutcome {
-            authd: outcome_authd,
-            namespace: Namespace::Device,
-        })
+        let mut renewed = vec![device_authority()];
+        renewed.extend(authd);
+        Ok(renewed)
     }
 
     /// The whole VSAPI `reauthorize` operation (zipline#43, widened by
@@ -1557,7 +1532,7 @@ impl ConnectionControl {
             *nonce = Some(self.consume_login_nonce(&actor, &zpr_addr, &ob.nonce)?);
         }
 
-        let mut outcomes: Vec<BlobOutcome> = Vec::new();
+        let mut outcomes: Vec<Vec<Attribute>> = Vec::new();
         if let Some(ssb) = &ss_blob {
             // A revoked bootstrap root never renews (zipline#136): denylist
             // check before the blob checks, same uniform rejection.
@@ -1615,15 +1590,11 @@ impl ConnectionControl {
         // assigned it at connect, and reauth never re-allocates it.
         let renewed_sources: Vec<String> = outcomes
             .iter()
-            .flat_map(|o| o.authd.iter())
+            .flatten()
             .map(|a| a.get_source().to_string())
             .filter(|s| s != libeval::attribute::SOURCE_ZPR)
             .collect();
-        let renewed_keys: Vec<&str> = outcomes
-            .iter()
-            .flat_map(|o| o.authd.iter())
-            .map(|a| a.get_key())
-            .collect();
+        let renewed_keys: Vec<&str> = outcomes.iter().flatten().map(|a| a.get_key()).collect();
         //
         // A logout (Drop) carries over ONLY internal-source attributes and
         // nothing in the `user.` namespace: a trusted service may have vended
@@ -1643,7 +1614,7 @@ impl ConnectionControl {
             .cloned()
             .collect();
         for outcome in outcomes {
-            authd_claims.extend(outcome.authd);
+            authd_claims.extend(outcome);
         }
 
         // Re-run policy under the same snapshot: a policy change since
@@ -1879,53 +1850,269 @@ impl ConnectionControl {
         }
         Ok(())
     }
+}
 
-    /// Preform authentication of an adapter or a node, then run through policy.
-    /// `unauthed_claims` - must include CN.
+verus! {
+
+impl ConnectionControl {
+    /// Perform authentication of an adapter or a node by its self-signed blob, then run through policy.
+    /// `unauthed_claims` - must include CN. `connection` - what the visa service saw of the connection itself.
     async fn authenticate_zpr_entity_rsa(
         &self,
         asm: Arc<Assembly>,
         ssb: &SelfSignedBlob,
         unauthd_claims: Vec<Attribute>,
-        authd_claims: Vec<Attribute>,
+        connection: Vec<Attribute>,
         dock_interface: u8,
-    ) -> Result<Approved, ServiceError> {
+    ) -> (result: Result<Approved, ServiceError>)
+        requires
+            // The caller adds nothing that needs a proof: only where and how the peer is connected.
+            forall|i: int| 0 <= i < connection@.len() ==> is_connection_claim(#[trigger] connection@[i]),
+        ensures
+            // The blob proves who the actor is, and policy admits it on what it proves.
+            result matches Ok(approved) ==> may_join(approved.actor, seq![AuthBlob::SS(*ssb)], unauthd_claims@),
+    {
         // a) is the auth correct (check policy for CN, check sig.)
         // b) is connection allowed by policy?
         //
         // Note that (b) is also needed for the AC type auth.
 
-        // A revoked bootstrap root never authenticates (zipline#136).
-        Self::check_bootstrap_denylist(&asm, &ssb.cn)?;
-
         // The fetch's position, read before the policy and its trusted
         // services are: every operation it covers is applied, an install's
         // published stores included (`crate::freshness`).
-        let fetched_at = asm.journal.applied();
+        let fetched_at = applied(&asm);
         // One coherent policy view for validation and authorization (PR #6 review).
-        let psnap = asm.policy_mgr.get_current_snapshot();
-        let mut authd_claims = authd_claims;
-        authd_claims.extend(self.authenticate_ss_blob(psnap.policy(), ssb, &unauthd_claims)?);
+        let psnap = current_snapshot(&asm);
+        let policy = psnap.policy_arc();
+        let proven = authenticate_device(self, &asm, &policy, ssb, unauthd_claims.as_slice())?;
+        let mut authd_claims = connection;
+        push_claims(&mut authd_claims, proven.as_slice());
+        let ghost blobs = seq![AuthBlob::SS(*ssb)];
+        let ghost (authenticated, claimed) = (authd_claims@, unauthd_claims@);
+        proof {
+            assert(blobs[0] == AuthBlob::SS(*ssb));
+            lemma_device_claims(psnap, blobs, 0, *ssb, connection@, proven@);
+        }
 
         // Ok checks out -- now run through policy.
-        let mut approved = self
-            .approve_endpoint(
-                &asm,
-                &psnap,
-                &ssb.cn,
-                unauthd_claims,
-                authd_claims,
-                dock_interface,
-                fetched_at,
-            )
-            .await?;
+        let approved = self.approve_endpoint(
+            &asm, &psnap, ssb.cn.as_str(), unauthd_claims, authd_claims, dock_interface, fetched_at,
+        ).await?;
+        let mut actor = approved.actor;
+        let ghost admitted = actor;
         // The visa service's own token gets the VS expiration. A 4 hour token would expire its
         // own authentication and it would start denying its own visas.
-        self.ident.stamp(&mut approved.actor, &ssb.cn)?;
-
-        Ok(approved)
+        stamp_ident(self, &mut actor, ssb.cn.as_str())?;
+        proof { lemma_identified(actor, admitted, psnap, blobs, authenticated, claimed); }
+        Ok(Approved { actor, addr_source: approved.addr_source, enrichment: approved.enrichment })
     }
+}
 
+/// Authenticate a device by its self-signed blob: its bootstrap key is not
+/// revoked, and signed the blob. Returns the claims the blob authenticates: the
+/// device authority, and the CN ([ConnectionControl::authenticate_ss_blob]).
+///
+/// Built-in RSA verification is the device authority (OIDC.md: the
+/// `<ns>.zpr.authority` invariant).
+fn authenticate_device(
+    cc: &ConnectionControl,
+    asm: &Assembly,
+    policy: &Policy,
+    ssb: &SelfSignedBlob,
+    unauthd_claims: &[Attribute],
+) -> (result: Result<Vec<Attribute>, ServiceError>)
+    ensures
+        // The CN's key is not on the denylist, and signed the blob within the clock skew of now.
+        result is Ok ==> not_denylisted(ssb.cn@)
+            && exists|now: int| #[trigger] clock_read(now) && device_proven(*policy, *ssb, now),
+        result matches Ok(claims) ==> claims@.len() == 2 && is_device_authority(claims@[0]) && is_cn_claim(claims@[1], ssb.cn@),
+{
+    // A revoked bootstrap root never authenticates, even while a stale
+    // policy still carries the key (zipline#136). Checked before signature
+    // work: the credential is administratively dead.
+    not_revoked(asm, ssb.cn.as_str())?;
+    let now = SystemTime::now();
+    let cn = cc.authenticate_ss_blob_at(policy, ssb, unauthd_claims, now)?;
+    let mut claims = vec![device_authority()];
+    push_claims(&mut claims, cn.as_slice());
+    Ok(claims)
+}
+
+/// The device authority that a bootstrap authentication gives. It does not
+/// expire (zipline#119).
+// TRUSTED: builds the attribute from constants; test_device_authority checks it.
+#[verifier::external_body]
+fn device_authority() -> (claim: Attribute)
+    ensures is_device_authority(claim),
+{
+    Attribute::builder(key::DEVICE_AUTHORITY)
+        .expires_in(bootstrap_authority_expiration())
+        .value(key::AUTHORITY_METHOD_BOOTSTRAP)
+}
+
+/// Refuse a CN on the denylist ([ConnectionControl::check_bootstrap_denylist]).
+// TRUSTED: looks the CN up in the denylist held in memory; the contract only names the answer.
+#[verifier::external_body]
+fn not_revoked(asm: &Assembly, cn: &str) -> (result: Result<(), ServiceError>)
+    ensures result is Ok ==> not_denylisted(cn@),
+{
+    ConnectionControl::check_bootstrap_denylist(asm, cn)
+}
+
+/// Authenticate a user by a login ([ConnectionControl::authenticate_oidc_blob]).
+/// Returns the claims the login authenticates.
+// TRUSTED: the JWT library checks the token's signature, issuer, audience and expiry, and `validate_id_token` its nonce;
+// their tests are in oidc/. The claims come from the token by the provider's mapping, and policy maps none to a CN or an
+// authority (test_reserved_attributes_are_refused); the user authority names the provider itself.
+#[verifier::external_body]
+async fn authenticate_user(cc: &ConnectionControl, psnap: &PolicySnapshot, blob: &OidcBlob) -> (result: Result<Vec<Attribute>, ServiceError>)
+    ensures
+        result is Ok ==> exists|service: Seq<char>| login_proven(*psnap, *blob, service),
+        result matches Ok(claims) ==> forall|i: int| 0 <= i < claims@.len() ==> login_claim(*psnap, *blob, #[trigger] claims@[i]),
+{
+    cc.authenticate_oidc_blob(psnap, blob).await
+}
+
+/// Put the identity token on the actor ([IdentIssuer::stamp]).
+// TRUSTED: signs a token, adds it as one attribute and puts its key first; test_stamp_ident checks it.
+#[verifier::external_body]
+fn stamp_ident(cc: &ConnectionControl, actor: &mut Actor, cn: &str) -> (result: Result<(), ServiceError>)
+    ensures result is Ok ==> is_stamped(*final(actor), *old(actor)),
+{
+    cc.ident.stamp(actor, cn)
+}
+
+/// The policy in force with its trusted services.
+// TRUSTED: returns what the policy manager has; the contract only names what was read.
+#[verifier::external_body]
+fn current_snapshot(asm: &Assembly) -> (psnap: PolicySnapshot)
+    ensures in_force(snapshot_policy(psnap)),
+{
+    asm.policy_mgr.get_current_snapshot()
+}
+
+/// The position the journal has applied.
+// TRUSTED: returns a number; no contract mentions it.
+#[verifier::external_body]
+fn applied(asm: &Assembly) -> u64 {
+    asm.journal.applied()
+}
+
+/// What the visa service sees of an adapter's connection: where it docks, its
+/// substrate address and its A2A public key, if that is usable.
+// TRUSTED: builds the claims under constant keys; test_connection_claims checks them.
+#[verifier::external_body]
+fn adapter_connection(req: &ConnectRequest, connect_via: &IpAddr) -> (claims: Vec<Attribute>)
+    ensures forall|i: int| 0 <= i < claims@.len() ==> is_connection_claim(#[trigger] claims@[i]),
+{
+    let mut claims = vec![
+        Attribute::builder(key::CONNECT_VIA).value(connect_via.to_string()),
+        Attribute::builder(key::SUBSTRATE_ADDR).value(req.substrate_addr.to_string()),
+    ];
+    match a2a_dh_pubkey_claim(&req.a2a_dh_public_key) {
+        Some(attr) => claims.push(attr),
+        None => warn!(target: CC, "adapter via {connect_via} sent no usable A2A DH public key"),
+    }
+    claims
+}
+
+/// What the visa service knows of a node's connection: its substrate address, if
+/// known ([substrate_addr_for]), and its A2A public key, if that is usable.
+///
+/// ## Errors
+/// The stored address can't be read.
+// TRUSTED: builds the claims under constant keys; test_connection_claims checks them.
+#[verifier::external_body]
+async fn node_connection(asm: &Assembly, addr: &IpAddr, cn: &str, a2a_dh_pubkey: Option<&PublicKey>) -> (result: Result<Vec<Attribute>, ServiceError>)
+    ensures result matches Ok(claims) ==> forall|i: int| 0 <= i < claims@.len() ==> is_connection_claim(#[trigger] claims@[i]),
+{
+    let mut claims = Vec::new();
+    if let Some(substrate_addr) = substrate_addr_for(asm, addr).await? {
+        claims.push(Attribute::builder(key::SUBSTRATE_ADDR).value(substrate_addr.to_string()));
+    }
+    match a2a_dh_pubkey.and_then(a2a_dh_pubkey_claim) {
+        Some(attr) => claims.push(attr),
+        None => warn!(target: CC, "node {cn} sent no usable A2A DH public key"),
+    }
+    Ok(claims)
+}
+
+/// What a node signed, as the blob an adapter would send.
+// TRUSTED: copies its arguments into the fields.
+#[verifier::external_body]
+fn signed_blob(cn: &str, challenge: &[u8], timestamp: u64, signature: &[u8]) -> (blob: SelfSignedBlob)
+    ensures is_blob_of(blob, cn@, challenge@, timestamp, signature@),
+{
+    SelfSignedBlob {
+        alg: ChallengeAlg::RsaSha256Pkcs1v15,
+        challenge: challenge.to_vec(),
+        cn: cn.to_string(),
+        timestamp,
+        signature: signature.to_vec(),
+    }
+}
+
+/// The claims the peer asserts, without those it may not make
+/// ([scrub_adapter_claims]).
+///
+/// Only a device (self-signed) blob carries a CN, so only a connect that
+/// presents one is required to claim it. A user-only login (OIDC blob, no
+/// bootstrap key) has no device identity at all and the node sends no CN
+/// claim for it; demanding one here would make user-only connects impossible.
+/// The claim is unauthenticated either way -- it is the validated blob, not
+/// the claim, that authenticates the CN.
+// TRUSTED: no contract says anything of these claims: approval uses none of them but an address that a join policy pins.
+#[verifier::external_body]
+fn asserted_claims(blobs: &[AuthBlob], claims: Vec<Claim>) -> Result<Vec<Attribute>, ServiceError> {
+    if blobs.iter().any(|blob| matches!(blob, AuthBlob::SS(_))) {
+        check_required_claims(&claims, &[key::CN])?;
+    }
+    scrub_adapter_claims(claims)
+}
+
+/// Where a gated test waits once every blob is validated. Does nothing in a release.
+// TRUSTED: changes nothing the proofs mention.
+#[verifier::external_body]
+async fn blobs_validated(_connect_via: &IpAddr) {
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        _connect_via,
+        crate::visareq_worker::race_gate::Point::BeforeConnectAuthorization,
+    )
+    .await;
+}
+
+// TRUSTED: builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn no_blob() -> ServiceError {
+    ServiceError::Param("at least one auth blob is required".into())
+}
+
+// TRUSTED: builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn external_auth_unsupported() -> ServiceError {
+    ServiceError::Internal("external auth not yet supported".into())
+}
+
+/// The error for a second blob that authenticates the same namespace.
+// TRUSTED: builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn repeated(namespace: &str) -> ServiceError {
+    ServiceError::Param(format!("duplicate {namespace} authentication"))
+}
+
+/// The error for a visa service adapter that isn't at the visa service's address.
+// TRUSTED: builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn vs_elsewhere(claimed: Option<&IpAddr>, vs_addr: &IpAddr) -> ServiceError {
+    ServiceError::AuthenticationFailed(format!(
+        "visa service adapter claimed address {claimed:?}, expected {vs_addr}"
+    ))
+}
+
+} // verus!
+
+impl ConnectionControl {
     /// Use policy to authorize the connection request. Works for adapters and nodes.
     /// If successful you get an authorized Actor back.
     ///
@@ -2005,7 +2192,11 @@ impl ConnectionControl {
             .await?;
         Self::assign(&asm, approved, endpoint_cn, renewal_of).await
     }
+}
 
+verus! {
+
+impl ConnectionControl {
     /// The policy half of [Self::authorize_connection_impl]: query the trusted
     /// services and approve the endpoint, deciding every attribute but a pool
     /// address. The actor carries the address it was pinned, granted or
@@ -2018,12 +2209,16 @@ impl ConnectionControl {
         psnap: &PolicySnapshot,
         endpoint_cn: &str,
         unauthd_claims: Vec<Attribute>,
-        mut authd_claims: Vec<Attribute>,
+        authd_claims: Vec<Attribute>,
         _dock_interface: u8,
         fetched_at: u64,
-    ) -> Result<Approved, ServiceError> {
+    ) -> (result: Result<Approved, ServiceError>)
+        ensures
+            // Policy admits the actor on exactly the authenticated claims and what the trusted services add to them.
+            result matches Ok(approved) ==> rightly_admitted(approved.actor, *psnap, authd_claims@, unauthd_claims@),
+    {
         // TODO: Check with our revocation tables.
-        info!(target: CC, "authorize_connection - TODO: check revocation table");
+        conn_log::revocation_unchecked();
         // Actor may be denied by CN -- we can detect that before calling into policy.
         // In the future actor may be denied if the credential associated with the auth service is revoked.
 
@@ -2031,65 +2226,18 @@ impl ConnectionControl {
         // Classification is the caller's job: a path that verified the CN (e.g. an RSA
         // blob signature) pushes it into `authd_claims` itself, and a path that only
         // received a claimed CN leaves it unauthenticated. `endpoint_cn` is log-only.
-        let current_policy = psnap.policy();
-        authd_claims.push(
-            Attribute::builder(key::CONFIG_ID)
-                .value(format!("{}", current_policy.get_version().unwrap_or(0))),
-        );
+        let policy = psnap.policy_arc();
+        let config = version_claim(&policy);
+        let mut given = authd_claims;
+        given.push(config);
 
-        // The enrichment (`crate::trusted_services::enrich`): every queryable
-        // trusted service is asked by the lookup identities of the actor's
-        // anchors -- the *authenticated* claims that no queryable service
-        // vended -- as (key, value) pairs so a source can tell a device CN from
-        // a user subject. They are in hand before approve_connection runs and
-        // before any ZPR address exists, which matters because the attributes
-        // fetched here feed the join decision itself. It is stamped with
-        // `fetched_at`, read before the policy snapshot was: the operation that
-        // writes the actor records it (`crate::freshness`).
-        //
-        // A lookup failure is indeterminate, not "the actor has no such
-        // attribute", and the two are indistinguishable once evaluation
-        // starts: a join policy can be satisfied by a missing key. The
-        // connection is refused rather than authorized against a partial claim
-        // set, so a trusted-service outage blocks new connections.
-        //
-        // The snapshot's stores are asked, not the live ts_mgr list, so the
-        // attributes feeding this join decision come from the same policy
-        // revision the decision is evaluated under (PR #6 review). The stores
-        // are shared Arcs, so an unchanged store carries the same
-        // cached/admitted data either way.
-        let services = psnap.trusted_services();
-        let credential = |source: &str| {
-            services
-                .iter()
-                .any(|service| service.get_source_id() == source && service.lookup().is_none())
-        };
-        let anchors: Vec<Attribute> = authd_claims
-            .iter()
-            .filter(|attr| is_anchor(attr, credential))
-            .cloned()
-            .collect();
-        let mut enrichment = enrich(
-            services,
-            &current_policy.lookup_identity_keys(),
-            &anchors,
-            fetched_at,
-        )
-        .await
-        .inspect_err(
-            |e| error!(target: CC, "ts service attr lookup failed for actor {endpoint_cn}: {e}"),
-        )?;
-        // What every credential-borne service vouches for arrived with this
-        // authentication, validated as of the same position.
-        enrichment.credentials = services
-            .iter()
-            .filter(|service| service.lookup().is_none())
-            .map(|service| service.get_source_id().to_string())
-            .collect();
-        // Only anchors go into the approval beside what the enrichment
-        // returned: nothing a queryable service vended before is carried over.
-        authd_claims = anchors;
-        authd_claims.extend(enrichment.attrs.iter().cloned());
+        // Only the anchors go into the approval beside what the enrichment
+        // returns: nothing a queryable service vended before is carried over.
+        let mut claims = anchors_of(psnap, given.as_slice());
+        let ghost anchors = claims@;
+        let enrichment = enrich_endpoint(psnap, claims.as_slice(), endpoint_cn, fetched_at).await?;
+        push_claims(&mut claims, enrichment.attrs.as_slice());
+        let ghost known = claims@;
 
         // zipline#102: the visa service's own address is fixed by configuration. It
         // cannot come from a policy pin (zipline#98 rejects pinning it) and a peer's
@@ -2098,126 +2246,349 @@ impl ConnectionControl {
         // an authenticated claim that approve_connection always commits. Only a
         // validated blob (or the VS authorizing itself) promotes the CN into
         // `authd_claims`, so a merely claimed `vs.zpr` gets nothing. The
-        // re-authorization and range arms below then treat it like any other
-        // pre-set address.
-        let authenticated_as_vs = authd_claims
-            .iter()
-            .any(|a| a.get_key() == key::CN && a.get_value().iter().any(|v| v == config::VS_CN));
-        let has_authd_addr = authd_claims.iter().any(|a| a.get_key() == key::ZPR_ADDR);
-        if authenticated_as_vs && !has_authd_addr {
-            authd_claims.push(
-                Attribute::builder(key::ZPR_ADDR).value(asm.config.get_vs_addr().to_string()),
-            );
+        // re-authorization and range arms of [assign_address] then treat it like
+        // any other pre-set address.
+        let ghost mut own = Seq::<Attribute>::empty();
+        if proves_vs(claims.as_slice()) && find_claim(claims.as_slice(), key::ZPR_ADDR).is_none() {
+            let address = address_claim(&own_addr(asm));
+            claims.push(address);
+            proof { own = seq![address]; }
         }
-
-        let ectx = EvalContext::new(psnap.policy_arc());
+        proof { assert(claims@ =~= known + own); }
 
         // TODO: Need to go in to eval and fix the approve_connection logic w/respect to the ROLE claim.
         // We won't know a priori if this is a node or adapter. Though sometimes we do know it's a node.
         // Anyway, best to let VS sort it out and do not do it in libeval.
-        let mut authd_actor =
-            match ectx.approve_connection(Some(&authd_claims), Some(&unauthd_claims)) {
-                Ok(approved) => approved,
-                Err(e) => {
-                    info!(target: CC, "connection not approved for cn {}: {}", endpoint_cn, e);
-                    return Err(e.into());
-                }
-            };
-
-        // The blob arms own the authority: register whichever namespaced authority
-        // attributes the authentication path stamped as identity attributes, rather
-        // than adding a blanket one here (OIDC.md: the `<ns>.zpr.authority` invariant).
-        for authority_key in [key::DEVICE_AUTHORITY, key::USER_AUTHORITY] {
-            if authd_actor.get_attribute(authority_key).is_some() {
-                authd_actor.add_identity_key(usize::MAX, authority_key)?;
-            }
-        }
+        let ectx = EvalContext::new(policy);
+        let mut actor = match ectx.approve_connection(Some(claims.as_slice()), Some(unauthd_claims.as_slice())) {
+            Ok(approved) => approved,
+            Err(e) => return Err(not_approved(endpoint_cn, e)),
+        };
+        let ghost approved = actor;
+        let ghost now = choose|now: int| #[trigger] clock_read(now) && rightly_approved(
+            approved, snapshot_policy(*psnap), claims@, addresses_among(unauthd_claims@), now);
 
         // zipline#99 (A3): a trusted service may grant the device's requested ZPR
         // address by vending an authenticated `device.zpr_addr` attribute. Promote
-        // the grant to the requested `zpr.addr` HERE — before the pre-set-address
-        // checks below — so it flows through exactly the zipline#98 arms (in
-        // range, not the VS, outside the pools, unheld, proof arms) with no
-        // duplication. Only authenticated attributes reach the actor
-        // (approve_connection never commits self-asserted claims to it), so a
-        // peer cannot steer its own address by claiming a grant. `addr_source`
-        // tells the log/error lines below apart: a rejected pin reads "static",
-        // a rejected grant reads "granted" (operator answer on the plan, Q2).
+        // the grant to the requested `zpr.addr` HERE, so that [assign_address] checks
+        // it exactly like a pin (in range, not the VS, outside the pools, unheld). Only
+        // authenticated attributes are read here, so a peer cannot steer its own
+        // address by claiming a grant. `addr_source` tells the log/error lines apart:
+        // a rejected pin reads "static", a rejected grant reads "granted" (operator
+        // answer on the plan, Q2).
         let mut addr_source = "static";
-        // PR #34 review (P1): read the grant from the accumulated authenticated
-        // CLAIMS, not from the actor. Actor::add_attribute is a keyed insert,
-        // so by the time the actor exists, grants from two trusted services
-        // have already collapsed to whichever source was iterated last — and
-        // that order comes from policy HashMap iteration, so the surviving
-        // address could vary across policy loads. `authd_claims` still holds
-        // every vended attribute, so conflicting grants are visible here.
-        // Distinct addresses — across sources or within one attribute — are
-        // ambiguous and rejected loudly (plan Q1); duplicates that agree are
-        // redundancy, not ambiguity.
-        let grant_attr_count = authd_claims
-            .iter()
-            .filter(|a| a.get_key() == key::DEVICE_ZPR_ADDR)
-            .count();
-        if grant_attr_count > 0 {
-            let mut values: Vec<String> = authd_claims
-                .iter()
-                .filter(|a| a.get_key() == key::DEVICE_ZPR_ADDR)
-                .flat_map(|a| a.get_value().iter().cloned())
-                .collect();
-            values.sort();
-            values.dedup();
-            // A grant that cannot be understood is an operator error to surface
-            // loudly, never something to silently fall back to the pool on (plan
-            // Q1): a device the operator meant to place would quietly come up
-            // somewhere else.
-            let [value] = values.as_slice() else {
-                warn!(target: CC, "rejecting {} grant for cn {}: expected exactly one address, got {:?}", key::DEVICE_ZPR_ADDR, endpoint_cn, values);
-                return Err(ServiceError::AuthenticationFailed(format!(
-                    "{} grant must resolve to exactly one address, got {} distinct values",
-                    key::DEVICE_ZPR_ADDR,
-                    values.len()
-                )));
-            };
-            let granted: IpAddr = value.parse().map_err(|_| {
-                warn!(target: CC, "rejecting {} grant for cn {}: not an IP address: '{}'", key::DEVICE_ZPR_ADDR, endpoint_cn, value);
-                ServiceError::AuthenticationFailed(format!(
-                    "{} grant is not an IP address: '{value}'",
-                    key::DEVICE_ZPR_ADDR
-                ))
-            })?;
-            match authd_actor.get_zpr_addr().copied() {
+        if let Some((text, granted)) = granted_address(claims.as_slice(), endpoint_cn)? {
+            match actor.get_zpr_addr().copied() {
                 // Two sources both claim to own the address decision: a policy
                 // pin that survived the join (zipline#97) and a trusted-service
                 // grant that disagrees with it. That is an operator error, not a
                 // tiebreak to invent — reject naming both.
                 Some(pinned) if pinned != granted => {
-                    warn!(target: CC, "rejecting connection for cn {}: trusted-service grant {}={} disagrees with the pre-set zpr address {}", endpoint_cn, key::DEVICE_ZPR_ADDR, granted, pinned);
-                    return Err(ServiceError::AuthenticationFailed(format!(
-                        "trusted-service grant {}={granted} disagrees with the pre-set zpr address {pinned}",
-                        key::DEVICE_ZPR_ADDR
-                    )));
+                    return Err(grant_disagrees(endpoint_cn, &granted, &pinned));
                 }
                 // The grant agrees with the pre-set address: redundant, not an
                 // error. The address keeps its original (static/pin) source.
-                Some(_) => {
-                    info!(target: CC, "trusted-service grant {}={} agrees with the pre-set zpr address for cn {}", key::DEVICE_ZPR_ADDR, granted, endpoint_cn);
-                }
+                Some(_) => conn_log::grant_agrees(endpoint_cn, &granted),
                 None => {
-                    authd_actor
-                        .add_attribute(Attribute::builder(key::ZPR_ADDR).value(value.as_str()))?;
+                    proof {
+                        // Without a cached address it has no address attribute: one that isn't an address isn't committed.
+                        lemma_no_address(approved, snapshot_policy(*psnap), claims@, addresses_among(unauthd_claims@), now);
+                    }
+                    actor.add_attribute(stamp(key::ZPR_ADDR, text)).unwrap();
                     addr_source = "granted";
-                    info!(target: CC, "honoring trusted-service grant of zpr address {} for cn {}", granted, endpoint_cn);
+                    conn_log::grant_honored(endpoint_cn, &granted);
+                    proof { assert(attrs(actor).remove(key::ZPR_ADDR@) =~= attrs(approved)); }
                 }
             }
         }
+        let ghost addressed = actor;
 
-        Ok(Approved {
-            actor: authd_actor,
-            addr_source,
-            enrichment,
-        })
+        // The blob arms own the authority: register whichever namespaced authority
+        // attributes the authentication path stamped as identity attributes, rather
+        // than adding a blanket one here (OIDC.md: the `<ns>.zpr.authority` invariant).
+        if actor.get_attribute(key::DEVICE_AUTHORITY).is_some() {
+            actor.add_identity_key(usize::MAX, key::DEVICE_AUTHORITY).unwrap();
+            proof {
+                assert(identity_keys(actor).last() == key::DEVICE_AUTHORITY@);
+                assert(identity_keys(actor).contains(key::DEVICE_AUTHORITY@));
+            }
+        }
+        let ghost with_device = identity_keys(actor);
+        assert(attrs(actor).contains_key(key::DEVICE_AUTHORITY@) ==> with_device.contains(key::DEVICE_AUTHORITY@));
+        if actor.get_attribute(key::USER_AUTHORITY).is_some() {
+            actor.add_identity_key(usize::MAX, key::USER_AUTHORITY).unwrap();
+            proof {
+                assert(identity_keys(actor).last() == key::USER_AUTHORITY@);
+                assert forall|k: Seq<char>| #[trigger] with_device.contains(k) implies identity_keys(actor).contains(k) by {
+                    let i = choose|i: int| 0 <= i < with_device.len() && with_device[i] == k;
+                    assert(identity_keys(actor)[i] == k);
+                }
+            }
+        }
+        proof {
+            assert(claims@ == anchors + enrichment.attrs@ + own);
+            assert(has_granted_address(actor, approved, claims@));
+            assert(admitted_with(actor, *psnap, authd_claims@, unauthd_claims@, approved, config, enrichment.attrs@, own, now));
+        }
+        Ok(Approved { actor, addr_source, enrichment })
     }
+}
 
+/// The claim that records the policy's version.
+fn version_claim(policy: &Policy) -> (claim: Attribute)
+    ensures is_version_claim(claim, *policy),
+{
+    let version = match policy.get_version() {
+        Some(version) => version,
+        None => 0,
+    };
+    let text = version.to_string();
+    proof { assert(is_number_text(version, text@)); }
+    stamp(key::CONFIG_ID, text.as_str())
+}
+
+/// The anchors among the claims (`crate::freshness`): the visa service's own,
+/// and those of a login.
+fn anchors_of(psnap: &PolicySnapshot, claims: &[Attribute]) -> (anchors: Vec<Attribute>)
+    ensures anchors@ == claims@.filter(|c: Attribute| is_anchor_claim(*psnap, c)),
+{
+    let mut anchors: Vec<Attribute> = Vec::new();
+    let ghost is_one = |c: Attribute| is_anchor_claim(*psnap, c);
+    proof { assert(anchors@ =~= claims@.take(0).filter(is_one)) by { reveal(Seq::filter); } }
+    for i in 0..claims.len()
+        invariant
+            is_one == (|c: Attribute| is_anchor_claim(*psnap, c)),
+            // The anchors among the claims looked at so far.
+            anchors@ == claims@.take(i as int).filter(is_one),
+    {
+        proof { lemma_filter_step(claims@, i as int, is_one); }
+        if claims[i].get_source() == "zpr" || is_login_service(psnap, claims[i].get_source()) {
+            anchors.push(claims[i].clone());
+        }
+    }
+    proof { assert(claims@.take(claims@.len() as int) =~= claims@); }
+    anchors
+}
+
+/// Whether the snapshot's policy declares `source` as a service whose claims
+/// come with a login.
+// TRUSTED: compares the source with the services the snapshot holds; the contract only names the answer.
+#[verifier::external_body]
+fn is_login_service(psnap: &PolicySnapshot, source: &str) -> (declared: bool)
+    ensures declared == login_service(*psnap, source@),
+{
+    is_credential_borne(psnap.trusted_services(), source)
+}
+
+/// The enrichment (`crate::trusted_services::enrich`): every queryable
+/// trusted service is asked by the lookup identities of the actor's
+/// anchors -- the *authenticated* claims that no queryable service
+/// vended -- as (key, value) pairs so a source can tell a device CN from
+/// a user subject. They are in hand before approve_connection runs and
+/// before any ZPR address exists, which matters because the attributes
+/// fetched here feed the join decision itself. It is stamped with
+/// `fetched_at`, read before the policy snapshot was: the operation that
+/// writes the actor records it (`crate::freshness`).
+///
+/// The snapshot's stores are asked, not the live ts_mgr list, so the
+/// attributes feeding this join decision come from the same policy
+/// revision the decision is evaluated under (PR #6 review). The stores
+/// are shared Arcs, so an unchanged store carries the same
+/// cached/admitted data either way.
+///
+/// ## Errors
+/// A lookup failure is indeterminate, not "the actor has no such
+/// attribute", and the two are indistinguishable once evaluation
+/// starts: a join policy can be satisfied by a missing key. The
+/// connection is refused rather than authorized against a partial claim
+/// set, so a trusted-service outage blocks new connections.
+// TRUSTED: asks every service, or none for the visa service's own actor, and fails if one does; the tests of `enrich`
+// check this. No service returns a CN or an authority of its own accord: a policy that maps to one is refused
+// (test_reserved_attributes_are_refused), and `enrich` derives a user authority only in the name of the service it asked
+// (the `derive_tests`).
+#[verifier::external_body]
+async fn enrich_endpoint(
+    psnap: &PolicySnapshot,
+    anchors: &[Attribute],
+    endpoint_cn: &str,
+    fetched_at: u64,
+) -> (result: Result<Enrichment, ServiceError>)
+    ensures
+        result matches Ok(enrichment) ==> vended_for(*psnap, anchors@, enrichment.attrs@)
+            && forall|c: Attribute| #[trigger] enrichment.attrs@.contains(c) ==> may_vend(*psnap, c),
+{
+    let services = psnap.trusted_services();
+    let keys = psnap.policy().lookup_identity_keys();
+    let mut enrichment = enrich(services, &keys, anchors, fetched_at)
+        .await
+        .inspect_err(
+            |e| error!(target: CC, "ts service attr lookup failed for actor {endpoint_cn}: {e}"),
+        )?;
+    // What every credential-borne service vouches for arrived with this
+    // authentication, validated as of the same position.
+    enrichment.credentials = services
+        .iter()
+        .filter(|service| service.lookup().is_none())
+        .map(|service| service.get_source_id().to_string())
+        .collect();
+    Ok(enrichment)
+}
+
+/// Whether the claims prove that the endpoint is the visa service.
+fn proves_vs(claims: &[Attribute]) -> (vs: bool)
+    ensures vs == claims_vs(claims@),
+{
+    for i in 0..claims.len()
+        invariant
+            // None of the claims looked at so far does.
+            forall|j: int| 0 <= j < i ==>
+                !(attr_key(#[trigger] claims@[j]) == key::CN@ && has_text(attr_values(claims@[j]), config::VS_CN@)),
+    {
+        if claims[i].get_key() == key::CN && claims[i].value_has(config::VS_CN) {
+            proof { assert(claims@.contains(claims@[i as int])); }
+            return true;
+        }
+    }
+    false
+}
+
+/// The claim that names the address.
+// TRUSTED: writes the address as text, which reads back as the same address; test_address_claim checks it.
+#[verifier::external_body]
+fn address_claim(addr: &IpAddr) -> (claim: Attribute)
+    ensures attr_key(claim) == key::ZPR_ADDR@, address_in(first_text(claim)) == Some(*addr),
+{
+    stamp(key::ZPR_ADDR, &addr.to_string())
+}
+
+/// The error for an endpoint that policy doesn't approve.
+// TRUSTED: writes to the log and converts the error; no proof depends on either.
+#[verifier::external_body]
+fn not_approved(cn: &str, e: libeval::error::EvalError) -> ServiceError {
+    info!(target: CC, "connection not approved for cn {cn}: {e}");
+    e.into()
+}
+
+/// The address that the trusted services grant, and its text, if they grant one.
+///
+/// Read from the accumulated authenticated claims, not from the actor (PR #34
+/// review, P1): the actor keeps one attribute per key, so by the time it exists,
+/// grants from two trusted services have collapsed to whichever source came last.
+///
+/// ## Errors
+/// The grants don't all name one address. Distinct addresses -- across sources
+/// or within one attribute -- are ambiguous and rejected loudly (plan Q1);
+/// duplicates that agree are redundancy, not ambiguity. A grant that cannot be
+/// understood is an operator error to surface loudly too, never something to
+/// silently fall back to the pool on: a device the operator meant to place would
+/// quietly come up somewhere else.
+fn granted_address<'a>(claims: &'a [Attribute], cn: &str) -> (result: Result<Option<(&'a str, IpAddr)>, ServiceError>)
+    ensures
+        result matches Ok(None) ==> !claims_key(claims@, key::DEVICE_ZPR_ADDR@),
+        result matches Ok(Some((text, addr))) ==> grants_only(claims@, text@) && address_in(text@) == Some(addr),
+{
+    let mut any = false;
+    let mut only: Option<&'a str> = None;
+    for i in 0..claims.len()
+        invariant
+            // Whether one of the claims looked at so far is a grant.
+            any == exists|j: int| 0 <= j < i && attr_key(#[trigger] claims@[j]) == key::DEVICE_ZPR_ADDR@,
+            // The text of all their values, if there is a value.
+            only is Some ==> exists|j: int| 0 <= j < i && has_grant(#[trigger] claims@[j]),
+            forall|j: int| 0 <= j < i ==> grants_at_most(#[trigger] claims@[j], text_of(only)),
+    {
+        if claims[i].get_key() == key::DEVICE_ZPR_ADDR {
+            any = true;
+            let values = claims[i].get_value();
+            for n in 0..values.len()
+                invariant
+                    0 <= i < claims@.len(),
+                    values@ == attr_values(claims@[i as int]),
+                    attr_key(claims@[i as int]) == key::DEVICE_ZPR_ADDR@,
+                    only is Some ==> exists|j: int| 0 <= j <= i && has_grant(#[trigger] claims@[j]),
+                    forall|j: int| 0 <= j < i ==> grants_at_most(#[trigger] claims@[j], text_of(only)),
+                    // All values of this claim looked at so far are that text too.
+                    forall|k: int| 0 <= k < n ==> text_of(only) == Some((#[trigger] values@[k])@),
+            {
+                let value = values[n].as_str();
+                match only {
+                    Some(text) => {
+                        let same = text == value;
+                        if !same {
+                            return Err(grant_ambiguous(cn, "more than one"));
+                        }
+                    }
+                    None => {
+                        proof { assert(has_grant(claims@[i as int])); }
+                        only = Some(value);
+                    }
+                }
+            }
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    let Some(text) = only else {
+        return Err(grant_ambiguous(cn, "none"));
+    };
+    proof {
+        let j = choose|j: int| 0 <= j < claims@.len() && has_grant(#[trigger] claims@[j]);
+        assert(claims@.contains(claims@[j]));
+        assert forall|c: Attribute, k: int| claims@.contains(c) && attr_key(c) == key::DEVICE_ZPR_ADDR@
+            && 0 <= k < attr_values(c).len() implies (#[trigger] attr_values(c)[k])@ == text@ by {
+            let j = choose|j: int| 0 <= j < claims@.len() && claims@[j] == c;
+            assert(grants_at_most(claims@[j], text_of(only)));
+        }
+    }
+    match parse_address(text) {
+        Some(addr) => Ok(Some((text, addr))),
+        None => Err(grant_no_address(cn, text)),
+    }
+}
+
+/// The address the text spells, if it is one.
+// TRUSTED: the standard library's parser, which `Actor::add_attribute` uses too.
+#[verifier::external_body]
+fn parse_address(text: &str) -> (addr: Option<IpAddr>)
+    ensures addr == address_in(text@),
+{
+    text.parse().ok()
+}
+
+/// Log that grants don't name one address, and build the error.
+// TRUSTED: writes to the log and builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn grant_ambiguous(cn: &str, found: &str) -> ServiceError {
+    warn!(target: CC, "rejecting {} grant for cn {cn}: expected exactly one address, got {found}", key::DEVICE_ZPR_ADDR);
+    ServiceError::AuthenticationFailed(format!(
+        "{} grant must resolve to exactly one address, got {found}",
+        key::DEVICE_ZPR_ADDR
+    ))
+}
+
+/// Log that a grant is no address, and build the error.
+// TRUSTED: writes to the log and builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn grant_no_address(cn: &str, text: &str) -> ServiceError {
+    warn!(target: CC, "rejecting {} grant for cn {cn}: not an IP address: '{text}'", key::DEVICE_ZPR_ADDR);
+    ServiceError::AuthenticationFailed(format!("{} grant is not an IP address: '{text}'", key::DEVICE_ZPR_ADDR))
+}
+
+/// Log that a grant disagrees with the address the actor has, and build the error.
+// TRUSTED: writes to the log and builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn grant_disagrees(cn: &str, granted: &IpAddr, pinned: &IpAddr) -> ServiceError {
+    warn!(target: CC, "rejecting connection for cn {cn}: trusted-service grant {}={granted} disagrees with the pre-set zpr address {pinned}", key::DEVICE_ZPR_ADDR);
+    ServiceError::AuthenticationFailed(format!(
+        "trusted-service grant {}={granted} disagrees with the pre-set zpr address {pinned}",
+        key::DEVICE_ZPR_ADDR
+    ))
+}
+
+} // verus!
+
+impl ConnectionControl {
     /// Give an approved endpoint its address now ([assign_address]): the one it
     /// carries if it may have it, else one from the pool for its role.
     /// `renewal_of` is as for [Self::authorize_connection_impl].
@@ -2321,6 +2692,17 @@ impl ConnectionControl {
     }
 }
 
+verus! {
+
+/// The visa service's own address.
+// TRUSTED: reads the configuration; the contract only names the address.
+#[verifier::external_body]
+pub(crate) fn own_addr(asm: &Assembly) -> (addr: IpAddr)
+    ensures own_address(addr),
+{
+    asm.config.get_vs_addr()
+}
+
 /// An endpoint that authentication and policy approved, before its address
 /// is assigned ([ConnectionControl::assign], or a join's plan).
 #[derive(Debug, Clone)]
@@ -2407,66 +2789,75 @@ pub(crate) fn assign_address(
     claim: &AddrClaim<'_>,
     vs_addr: IpAddr,
     pool: &NetMgr,
-) -> Result<AddrAssignment, ServiceError> {
-    let actor_role = if actor.is_node() {
-        Role::Node
-    } else {
-        Role::Adapter
-    };
+) -> (result: Result<AddrAssignment, ServiceError>)
+    ensures
+        // It gets the address it carries exactly if it may have it, given who holds it now.
+        result matches Ok(AddrAssignment::Carried(addr)) ==> cached_addr(*actor) == Some(addr)
+            && may_have(*actor, addr, *claim, vs_addr),
+        result is Err ==> (cached_addr(*actor) matches Some(addr) && !may_have(*actor, addr, *claim, vs_addr)),
+        // One that carries none gets one from the pool for its role.
+        result matches Ok(AddrAssignment::Pool(role)) ==> cached_addr(*actor) is None
+            && role == if is_node_actor(attrs(*actor)) { Role::Node } else { Role::Adapter },
+{
     let Some(addr) = actor.get_zpr_addr().copied() else {
-        return Ok(AddrAssignment::Pool(actor_role));
+        return Ok(AddrAssignment::Pool(if actor.is_node() { Role::Node } else { Role::Adapter }));
     };
-    let AddrClaim {
-        endpoint_cn,
-        source: addr_source,
-        renewal_of,
-        holder,
-    } = *claim;
-    if renewal_of == Some(addr) {
-        info!(target: CC, "re-authorizing {actor_role:?} cn {} at its live ZPR addr {} (proven session renewal)", endpoint_cn, addr);
+    let (cn, source) = (claim.endpoint_cn, claim.source);
+    if matches!(claim.renewal_of, Some(proven) if proven == addr) {
+        conn_log::session_renewed(actor, cn, &addr);
         return Ok(AddrAssignment::Carried(addr));
     }
-    match holder {
-        Some(holder)
-            if holder.is_node()
-                && actor.is_node()
-                && holder.get_cn().is_some()
-                && holder.get_cn() == actor.get_cn() =>
-        {
-            info!(target: CC, "re-authorizing node cn {} at its live ZPR addr {} (RSA-proven node reconnect)", endpoint_cn, addr);
+    let is_vs = has_cn(actor, config::VS_CN);
+    match claim.holder {
+        Some(holder) if holder.is_node() && actor.is_node() && same_cn(holder, actor) => {
+            conn_log::node_reconnected(cn, &addr);
         }
-        Some(holder)
-            if addr == vs_addr
-                && holder.get_cn() == Some(config::VS_CN)
-                && actor.get_cn() == Some(config::VS_CN) =>
-        {
-            info!(target: CC, "re-authorizing the visa service at its own ZPR addr {}", addr);
+        Some(holder) if addr == vs_addr && has_cn(holder, config::VS_CN) && is_vs => {
+            conn_log::visa_service_returned(&addr);
         }
-        Some(_) => {
-            warn!(target: CC, "rejecting {addr_source} zpr address already held by a live actor, claimed by cn {}: {}", endpoint_cn, addr);
-            return Err(ServiceError::AuthenticationFailed(format!(
-                "{addr_source} zpr address already held by a live actor: {addr}"
-            )));
-        }
+        Some(_) => return Err(address_refused(source, "already held by a live actor", cn, &addr)),
         None => {
-            let is_vs_self = addr == vs_addr && actor.get_cn() == Some(config::VS_CN);
-            if !zpr::addrs::is_zpr_addr(&addr) || (addr == vs_addr && !is_vs_self) {
-                warn!(target: CC, "rejecting {addr_source} zpr address out of range for cn {}: {}", endpoint_cn, addr);
-                return Err(ServiceError::AuthenticationFailed(format!(
-                    "{addr_source} zpr address out of range: {addr}"
-                )));
+            if !zpr::addrs::is_zpr_addr(&addr) || (addr == vs_addr && !is_vs) {
+                return Err(address_refused(source, "out of range", cn, &addr));
             }
             if pool.is_managed_address(&addr) {
-                warn!(target: CC, "rejecting {addr_source} zpr address inside a managed pool for cn {}: {}", endpoint_cn, addr);
-                return Err(ServiceError::AuthenticationFailed(format!(
-                    "{addr_source} zpr address inside a managed pool: {addr}"
-                )));
+                return Err(address_refused(source, "inside a managed pool", cn, &addr));
             }
-            info!(target: CC, "authorized connection of {actor_role:?} cn {} with {addr_source} ZPR addr {}", endpoint_cn, addr);
+            conn_log::address_accepted(actor, cn, source, &addr);
         }
     }
     Ok(AddrAssignment::Carried(addr))
 }
+
+/// Whether the actor's CN is `cn`.
+fn has_cn(actor: &Actor, cn: &str) -> (has: bool)
+    ensures has == (actor_cn(attrs(*actor)) == Some(cn@)),
+{
+    match actor.get_cn() {
+        Some(own) => own == cn,
+        None => false,
+    }
+}
+
+/// Whether both actors have a CN, and the same one. Two without a CN never match.
+fn same_cn(a: &Actor, b: &Actor) -> (same: bool)
+    ensures same == (actor_cn(attrs(*a)) is Some && actor_cn(attrs(*a)) == actor_cn(attrs(*b))),
+{
+    match a.get_cn() {
+        Some(cn) => has_cn(b, cn),
+        None => false,
+    }
+}
+
+/// Log that the claimed address is refused, and build the error.
+// TRUSTED: writes to the log and builds the error, whose text no proof depends on.
+#[verifier::external_body]
+fn address_refused(source: &str, why: &str, cn: &str, addr: &IpAddr) -> ServiceError {
+    conn_log::address_refused(source, why, cn, addr);
+    ServiceError::AuthenticationFailed(format!("{source} zpr address {why}: {addr}"))
+}
+
+} // verus!
 
 /// A node's own substrate address, taken from the resolved topology: for a peer `P` sharing
 /// a link with `node_addr`, `P`'s resolved link points back at `node_addr`'s substrate. That
@@ -2826,7 +3217,7 @@ pub(crate) mod tests {
     use zpr::policy::v1;
     use zpr::vsapi::v1 as vsapi;
 
-    fn make_cc(ident: &str) -> ConnectionControl {
+    pub(super) fn make_cc(ident: &str) -> ConnectionControl {
         ConnectionControl::new(ident.to_string())
     }
 
@@ -3184,7 +3575,7 @@ pub(crate) mod tests {
         assert!(matches!(result, Err(ServiceError::AuthenticationFailed(_))));
     }
 
-    fn make_policy_with_node_join_policy(cn: &str, pubkey_der: &[u8]) -> Vec<u8> {
+    pub(super) fn make_policy_with_node_join_policy(cn: &str, pubkey_der: &[u8]) -> Vec<u8> {
         let mut msg = capnp::message::Builder::new_default();
         {
             let mut policy_bldr = msg.init_root::<v1::policy::Builder>();
@@ -4788,7 +5179,7 @@ pub(crate) mod tests {
     pub(crate) const OIDC_LIFETIME_SECS: u32 = 43200;
 
     /// Unix seconds for "now" (the JWT library validates `exp` against real time).
-    fn unix_now() -> u64 {
+    pub(super) fn unix_now() -> u64 {
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -4811,13 +5202,13 @@ pub(crate) mod tests {
     }
 
     /// Sign `claims` with the fixture RSA key under the standard kid.
-    fn mint_signed(claims: serde_json::Value) -> String {
+    pub(super) fn mint_signed(claims: serde_json::Value) -> String {
         let signing_key = jwt::EncodingKey::from_rsa_pem(test_rsa_pem()).unwrap();
         mint_token(claims, TEST_KID, jwt::Algorithm::RS256, &signing_key)
     }
 
     /// An OIDC auth blob for the fixture issuer carrying `id_token`.
-    fn oidc_blob(id_token: String) -> AuthBlob {
+    pub(super) fn oidc_blob(id_token: String) -> AuthBlob {
         AuthBlob::Oidc(OidcBlob {
             issuer: OIDC_ISSUER.to_string(),
             id_token,
@@ -4826,7 +5217,7 @@ pub(crate) mod tests {
     }
 
     /// Install the standard zipline#11 OIDC policy (no bootstrap keys, join-any) on `asm`.
-    async fn install_oidc_policy(asm: &Arc<Assembly>, oidc: OidcConfig) {
+    pub(super) async fn install_oidc_policy(asm: &Arc<Assembly>, oidc: OidcConfig) {
         asm.policy_mgr
             .update_policy_from_container_bytes(make_oidc_connect_policy(
                 "google",
@@ -5278,10 +5669,7 @@ pub(crate) mod tests {
             .await
             .expect("the pinned snapshot's provider must keep serving the in-flight connect");
         assert!(
-            outcome
-                .authd
-                .iter()
-                .any(|a| a.get_key() == key::USER_AUTHORITY),
+            outcome.iter().any(|a| a.get_key() == key::USER_AUTHORITY),
             "outcome must carry the user authority from the pinned provider"
         );
     }
@@ -5531,7 +5919,7 @@ pub(crate) mod tests {
             .authenticate_oidc_blob(&pinned, &blob)
             .await
             .expect("minted token must validate");
-        let authd = outcome.authd;
+        let authd = outcome;
 
         // Authorization policy declares BOTH trusted services, so `user.sub` is a
         // lookup-identity key and the join policy (no conditions) admits the login.
@@ -5682,7 +6070,6 @@ pub(crate) mod tests {
             .expect("session-bound renewal must validate");
 
         let authority = outcome
-            .authd
             .iter()
             .find(|a| a.get_key() == key::USER_AUTHORITY)
             .expect("renewed outcome must carry the user authority");
@@ -5696,7 +6083,6 @@ pub(crate) mod tests {
             "renewed authority expiry must be strictly later (iat-anchored window)"
         );
         let sub_attr = outcome
-            .authd
             .iter()
             .find(|a| a.get_key() == "user.oidc-subject")
             .expect("renewed outcome must carry the mapped sub");
@@ -11672,5 +12058,756 @@ pub(crate) mod tests {
         );
         let logout = zode_logout(&asm, &cc, addr, &privkey, cn).await;
         assert!(!has_google_anchors(&logout), "the logout drops the anchors");
+    }
+}
+
+/// Examples of who may join, as whom, and at which address (see `libeval/AGENTS.md`), and tests of the trusted code
+/// beneath them.
+#[cfg(test)]
+pub(crate) mod join_spots {
+    use super::tests::{
+        gen_rsa_test_keypair, install_bootstrap_policy, install_oidc_policy, make_cc,
+        make_connect_request, make_policy_with_node_join_policy, make_valid_ss_blob, mint_signed,
+        oidc_base_claims, oidc_blob, sign_node_challenge, unix_now,
+    };
+    use super::*;
+    use vstd::pervasive::runtime_assert;
+
+    verus! {
+
+    const DEVICE: &'static str = "test-adapter.zpr";
+
+    // TRUSTED: test fixture; an actor with this role and CN, and this address if one is given.
+    #[verifier::external_body]
+    pub(crate) fn actor_of(node: bool, cn: &str, addr: Option<IpAddr>) -> (actor: Actor)
+        ensures
+            is_node_actor(attrs(actor)) == node,
+            actor_cn(attrs(actor)) == Some(cn@),
+            cached_addr(actor) == addr,
+    {
+        let mut actor = Actor::new();
+        actor.add_attribute(stamp(key::ROLE, if node { "node" } else { "adapter" })).unwrap();
+        actor.add_attribute(stamp(key::CN, cn)).unwrap();
+        if let Some(addr) = addr {
+            actor.add_attribute(address_claim(&addr)).unwrap();
+        }
+        actor
+    }
+
+    // TRUSTED: test fixture; `actor` as policy approves it, with nothing fetched.
+    #[verifier::external_body]
+    pub(crate) fn approved_as(actor: Actor) -> (approved: Approved)
+        ensures approved.actor == actor,
+    {
+        Approved { actor, addr_source: "static", enrichment: Enrichment::default() }
+    }
+
+    // TRUSTED: test fixture; the address with this text.
+    #[verifier::external_body]
+    pub(crate) fn address(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    // TRUSTED: test fixture; the service's pools.
+    #[verifier::external_body]
+    fn pool() -> NetMgr {
+        NetMgr::new_v6().unwrap()
+    }
+
+    // TRUSTED: test fixture; a time `secs` whole seconds after the epoch.
+    #[verifier::external_body]
+    fn at(secs: u32) -> (time: SystemTime)
+        ensures epoch_secs(instant(time)) == secs,
+    {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs.into())
+    }
+
+    // TRUSTED: test fixture.
+    #[verifier::external_body]
+    fn control() -> ConnectionControl {
+        make_cc("test-vs")
+    }
+
+    // TRUSTED: test fixture; a policy without any key.
+    #[verifier::external_body]
+    fn no_keys() -> Policy {
+        Policy::new_empty()
+    }
+
+    // TRUSTED: test fixture; an unsigned blob with this CN and timestamp.
+    #[verifier::external_body]
+    fn unsigned(cn: &str, timestamp: u64) -> (blob: SelfSignedBlob)
+        ensures blob.cn@ == cn@, blob.timestamp == timestamp,
+    {
+        signed_blob(cn, b"challenge", timestamp, b"nothing")
+    }
+
+    // TRUSTED: test fixture; a service with a policy that has the key of the device `cn`, and `count` blobs signed with it.
+    #[verifier::external_body]
+    async fn device_login(cn: &'static str, count: usize) -> (login: (Arc<Assembly>, ConnectRequest))
+        ensures
+            login.1.blobs@.len() == count,
+            forall|i: int| 0 <= i < count ==> ((#[trigger] login.1.blobs@[i]) matches AuthBlob::SS(blob) && blob.cn@ == cn@),
+    {
+        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+        let (private, public) = gen_rsa_test_keypair();
+        install_bootstrap_policy(&asm, cn, &public).await;
+        let blobs = (0..count).map(|_| make_valid_ss_blob(&private, cn)).collect();
+        (asm, make_connect_request(blobs, cn))
+    }
+
+    // TRUSTED: test fixture; a service whose policy has an identity provider, and a login there by a peer that claims the
+    // CN of [DEVICE] besides.
+    #[verifier::external_body]
+    async fn user_login() -> (login: (Arc<Assembly>, ConnectRequest))
+        ensures login.1.blobs@.len() == 1, login.1.blobs@[0] is Oidc,
+    {
+        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+        install_oidc_policy(&asm, crate::test_helpers::make_test_oidc_config()).await;
+        (asm, make_connect_request(vec![oidc_blob(mint_signed(oidc_base_claims()))], DEVICE))
+    }
+
+    // TRUSTED: test fixture; authenticates [DEVICE] as a node, with a policy that has its key and makes it one.
+    #[verifier::external_body]
+    async fn node_login() -> (login: (Arc<Assembly>, u64, Vec<u8>)) {
+        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+        let (private, public) = gen_rsa_test_keypair();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(make_policy_with_node_join_policy(DEVICE, &public))
+            .await
+            .unwrap();
+        let timestamp = unix_now();
+        let signature = sign_node_challenge(&private, timestamp, DEVICE, b"challenge");
+        (asm, timestamp, signature)
+    }
+
+    // ---- At which address ----
+
+    /// What `actor` gets if `holder` is at the address it carries, and the visa service at `vs_addr`.
+    fn assigned(actor: &Actor, holder: Option<&Actor>, renewal_of: Option<IpAddr>, vs_addr: IpAddr) -> (result: Result<AddrAssignment, ServiceError>)
+        ensures
+            result matches Ok(AddrAssignment::Carried(addr)) ==> cached_addr(*actor) == Some(addr),
+            result matches Ok(AddrAssignment::Pool(role)) ==> cached_addr(*actor) is None
+                && role == if is_node_actor(attrs(*actor)) { Role::Node } else { Role::Adapter },
+            cached_addr(*actor) is None ==> result is Ok,
+            cached_addr(*actor) matches Some(addr) ==> result is Ok == may_have(
+                *actor, addr, AddrClaim { endpoint_cn: "cn", source: "static", renewal_of, holder }, vs_addr),
+    {
+        let claim = AddrClaim { endpoint_cn: "cn", source: "static", renewal_of, holder };
+        assign_address(actor, &claim, vs_addr, &pool())
+    }
+
+    /// pdd_spot: a node gets back the address its own live record holds, and an actor whose session is proven keeps its
+    /// address whoever holds it.
+    #[test]
+    fn spot_returning_actor_keeps_its_address() {
+        let (addr, vs_addr) = (address("fd5a:5052::7"), address("127.0.0.1"));
+        let node = actor_of(true, "node.zpr", Some(addr));
+        runtime_assert(assigned(&node, Some(&node), None, vs_addr).is_ok());
+        let other = actor_of(false, "other.zpr", Some(addr));
+        runtime_assert(assigned(&other, Some(&node), Some(addr), vs_addr).is_ok());
+    }
+
+    /// pdd_spot: an adapter doesn't get the address of a live actor, even one with its CN. Nor does a node with another
+    /// CN, or anybody else that of the visa service.
+    #[test]
+    fn spot_live_address_is_refused() {
+        proof { reveal_strlit("a.zpr"); reveal_strlit("node.zpr"); reveal_strlit("vs.zpr"); }
+        let (addr, vs_addr) = (address("fd5a:5052::7"), address("127.0.0.1"));
+        let adapter = actor_of(false, "a.zpr", Some(addr));
+        runtime_assert(assigned(&adapter, Some(&adapter), None, vs_addr).is_err());
+        let (node, other) = (actor_of(true, "a.zpr", Some(addr)), actor_of(true, "node.zpr", Some(addr)));
+        runtime_assert(assigned(&node, Some(&other), None, vs_addr).is_err());
+        let (vs, thief) = (actor_of(false, config::VS_CN, Some(vs_addr)), actor_of(false, "a.zpr", Some(vs_addr)));
+        runtime_assert(assigned(&thief, Some(&vs), None, vs_addr).is_err());
+        runtime_assert(assigned(&thief, None, None, vs_addr).is_err());
+        runtime_assert(assigned(&vs, Some(&vs), None, vs_addr).is_ok());
+    }
+
+    /// pdd_refute: having the same CN doesn't let an adapter take a live actor's address.
+    #[cfg(pdd_refute = "same_cn_takes_address")]
+    #[test]
+    fn refute_same_cn_takes_address() {
+        let adapter = actor_of(false, "a.zpr", Some(address("fd5a:5052::7")));
+        runtime_assert(assigned(&adapter, Some(&adapter), None, address("127.0.0.1")).is_ok()); // must fail: same_cn_takes_address
+    }
+
+    /// pdd_refute: the visa service's address isn't free to others while nobody holds it.
+    #[cfg(pdd_refute = "vs_address_is_free")]
+    #[test]
+    fn refute_vs_address_is_free() {
+        let vs_addr = address("127.0.0.1");
+        let thief = actor_of(false, "a.zpr", Some(vs_addr));
+        proof { reveal_strlit("a.zpr"); reveal_strlit("vs.zpr"); }
+        runtime_assert(assigned(&thief, None, None, vs_addr).is_ok()); // must fail: vs_address_is_free
+    }
+
+    /// pdd_spot: an actor without an address gets one from the pool for its own role.
+    #[test]
+    fn spot_pool_for_its_role() {
+        let vs_addr = address("fd5a:5052::1");
+        let (node, adapter) = (actor_of(true, "a.zpr", None), actor_of(false, "a.zpr", None));
+        runtime_assert(matches!(assigned(&node, None, None, vs_addr), Ok(AddrAssignment::Pool(Role::Node))));
+        runtime_assert(matches!(assigned(&adapter, None, None, vs_addr), Ok(AddrAssignment::Pool(Role::Adapter))));
+    }
+
+    /// pdd_refute: an adapter gets no address from the nodes' pool.
+    #[cfg(pdd_refute = "adapter_in_node_pool")]
+    #[test]
+    fn refute_adapter_in_node_pool() {
+        let vs_addr = address("fd5a:5052::1");
+        let adapter = actor_of(false, "a.zpr", None);
+        runtime_assert(matches!(assigned(&adapter, None, None, vs_addr), Ok(AddrAssignment::Pool(Role::Node)))); // must fail: adapter_in_node_pool
+    }
+
+    /// The claims `first` and `second` of a granted address.
+    fn grants(first: &str, second: &str) -> (claims: [Attribute; 2])
+        ensures
+            attr_key(claims@[0]) == key::DEVICE_ZPR_ADDR@, is_only_value(claims@[0], first@),
+            attr_key(claims@[1]) == key::DEVICE_ZPR_ADDR@, is_only_value(claims@[1], second@),
+    {
+        [stamp(key::DEVICE_ZPR_ADDR, first), stamp(key::DEVICE_ZPR_ADDR, second)]
+    }
+
+    /// pdd_spot: two grants of different addresses are refused; a grant is never overlooked.
+    #[test]
+    fn spot_grants_must_agree() {
+        proof { reveal_strlit("fd5a:5052::7"); reveal_strlit("fd5a:5052::77"); }
+        let claims = grants("fd5a:5052::7", "fd5a:5052::77");
+        let ghost seen = claims@;
+        let differ = granted_address(claims.as_slice(), "cn");
+        proof {
+            assert(seen.contains(seen[0]) && seen.contains(seen[1]));
+            assert forall|text: Seq<char>| !#[trigger] grants_only(seen, text) by {
+                assert(grants_only(seen, text) ==> attr_values(seen[0])[0]@ == text && attr_values(seen[1])[0]@ == text);
+            }
+        }
+        runtime_assert(differ.is_err());
+        let claims = grants("fd5a:5052::7", "fd5a:5052::7");
+        let agree = granted_address(claims.as_slice(), "cn");
+        proof { assert(claims@.contains(claims@[0])); }
+        runtime_assert(!matches!(agree, Ok(None)));
+    }
+
+    /// pdd_refute: no grant wins over one that disagrees with it.
+    #[cfg(pdd_refute = "one_grant_wins")]
+    #[test]
+    fn refute_one_grant_wins() {
+        proof { reveal_strlit("fd5a:5052::7"); reveal_strlit("fd5a:5052::77"); }
+        let claims = grants("fd5a:5052::7", "fd5a:5052::77");
+        runtime_assert(granted_address(claims.as_slice(), "cn").is_ok()); // must fail: one_grant_wins
+    }
+
+    // ---- As whom ----
+
+    /// pdd_spot: a blob signed 181 seconds before or after now proves nothing, nor does one for another CN than claimed.
+    #[test]
+    fn spot_stale_or_foreign_blob_is_refused() {
+        proof { reveal_strlit("a.zpr"); reveal_strlit("node.zpr"); }
+        let (cc, policy) = (control(), no_keys());
+        let claims = [stamp(key::CN, "a.zpr")];
+        for_time(&cc, &policy, claims.as_slice(), 819);
+        for_time(&cc, &policy, claims.as_slice(), 1181);
+        let foreign = cc.authenticate_ss_blob_at(&policy, &unsigned("node.zpr", 1000), claims.as_slice(), at(1000));
+        runtime_assert(foreign.is_err());
+    }
+
+    /// A blob of second 1000 is refused at second `now`, more than 180 seconds away.
+    fn for_time(cc: &ConnectionControl, policy: &Policy, claims: &[Attribute], now: u32)
+        requires now < 820 || now > 1180,
+    {
+        runtime_assert(cc.authenticate_ss_blob_at(policy, &unsigned("a.zpr", 1000), claims, at(now)).is_err());
+    }
+
+    /// pdd_refute: a blob signed 181 seconds ago isn't accepted.
+    #[cfg(pdd_refute = "stale_blob_accepted")]
+    #[test]
+    fn refute_stale_blob_accepted() {
+        let claims = [stamp(key::CN, "a.zpr")];
+        let result = control().authenticate_ss_blob_at(&no_keys(), &unsigned("a.zpr", 1000), claims.as_slice(), at(1181));
+        runtime_assert(result.is_ok()); // must fail: stale_blob_accepted
+    }
+
+    /// pdd_refute: a blob doesn't prove another CN than the peer claims.
+    #[cfg(pdd_refute = "foreign_cn_accepted")]
+    #[test]
+    fn refute_foreign_cn_accepted() {
+        proof { reveal_strlit("a.zpr"); reveal_strlit("node.zpr"); }
+        let claims = [stamp(key::CN, "a.zpr")];
+        let result = control().authenticate_ss_blob_at(&no_keys(), &unsigned("node.zpr", 1000), claims.as_slice(), at(1000));
+        runtime_assert(result.is_ok()); // must fail: foreign_cn_accepted
+    }
+
+    // ---- Who may join ----
+
+    /// pdd_spot: a device that logs in is exactly the one its blob proves. Tells if it could join.
+    async fn spot_device_is_who_it_proves(via: IpAddr) -> bool {
+        let login = device_login(DEVICE, 1).await;
+        let ghost first = login.1.blobs@[0];
+        match control().approve_adapter_or_node(login.0, login.1, &via).await {
+            Ok(approved) => {
+                let actor = approved.actor;
+                proof { assert(first is SS); }
+                runtime_assert(has_cn(&actor, DEVICE));
+                runtime_assert(actor.get_attribute(key::DEVICE_AUTHORITY).is_some());
+                true
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// pdd_refute: a device doesn't join under another CN than it proves.
+    #[cfg(pdd_refute = "device_is_another")]
+    async fn refute_device_is_another() {
+        proof { reveal_strlit("test-adapter.zpr"); reveal_strlit("vs.zpr"); }
+        let login = device_login(DEVICE, 1).await;
+        let ghost first = login.1.blobs@[0];
+        if let Ok(Approved { actor, .. }) = control().approve_adapter_or_node(login.0, login.1, &address("fd5a:5052::1")).await {
+            proof { assert(first is SS); }
+            runtime_assert(has_cn(&actor, config::VS_CN)); // must fail: device_is_another
+        }
+    }
+
+    /// pdd_spot: the visa service's own adapter joins at the visa service's address. Tells if it could join.
+    async fn spot_visa_service_at_its_address(via: IpAddr) -> bool {
+        let login = device_login(config::VS_CN, 1).await;
+        let ghost first = login.1.blobs@[0];
+        match control().approve_adapter_or_node(login.0, login.1, &via).await {
+            Ok(approved) => {
+                let actor = approved.actor;
+                proof { assert(first is SS); }
+                runtime_assert(actor.get_zpr_addr().is_some());
+                proof { assert(own_address(cached_addr(actor)->0)); }
+                true
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// pdd_refute: the visa service's own adapter doesn't join without an address.
+    #[cfg(pdd_refute = "visa_service_unplaced")]
+    async fn refute_visa_service_unplaced() {
+        let login = device_login(config::VS_CN, 1).await;
+        let ghost first = login.1.blobs@[0];
+        if let Ok(Approved { actor, .. }) = control().approve_adapter_or_node(login.0, login.1, &address("fd5a:5052::1")).await {
+            proof { assert(first is SS); }
+            runtime_assert(actor.get_zpr_addr().is_none()); // must fail: visa_service_unplaced
+        }
+    }
+
+    /// pdd_spot: a user that logs in without a device has no CN, though it claims one, nor a device authority. Tells if
+    /// it could join.
+    async fn spot_user_gets_no_claimed_cn(via: IpAddr) -> bool {
+        let login = user_login().await;
+        match control().approve_adapter_or_node(login.0, login.1, &via).await {
+            Ok(approved) => {
+                let actor = approved.actor;
+                runtime_assert(actor.get_attribute(key::CN).is_none());
+                runtime_assert(actor.get_attribute(key::DEVICE_AUTHORITY).is_none());
+                true
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// pdd_refute: a user doesn't get the CN it only claims.
+    #[cfg(pdd_refute = "claimed_cn_kept")]
+    async fn refute_claimed_cn_kept() {
+        let login = user_login().await;
+        if let Ok(Approved { actor, .. }) = control().approve_adapter_or_node(login.0, login.1, &address("fd5a:5052::1")).await {
+            runtime_assert(actor.get_attribute(key::CN).is_some()); // must fail: claimed_cn_kept
+        }
+    }
+
+    /// pdd_spot: nobody joins without a blob, or with two for the device.
+    async fn spot_one_blob_for_the_device(via: IpAddr) {
+        let none = device_login(DEVICE, 0).await;
+        runtime_assert(control().approve_adapter_or_node(none.0, none.1, &via).await.is_err());
+        let twice = device_login(DEVICE, 2).await;
+        proof { assert(twice.1.blobs@[0] is SS && twice.1.blobs@[1] is SS); }
+        runtime_assert(control().approve_adapter_or_node(twice.0, twice.1, &via).await.is_err());
+    }
+
+    /// pdd_refute: two blobs for the device aren't accepted.
+    #[cfg(pdd_refute = "two_device_blobs")]
+    async fn refute_two_device_blobs() {
+        let twice = device_login(DEVICE, 2).await;
+        proof { assert(twice.1.blobs@[0] is SS && twice.1.blobs@[1] is SS); }
+        let actor = control().approve_adapter_or_node(twice.0, twice.1, &address("fd5a:5052::1")).await;
+        runtime_assert(actor.is_ok()); // must fail: two_device_blobs
+    }
+
+    /// pdd_spot: what [may_join] says, each clause spelled out. Tells if the device could join.
+    async fn spot_every_clause_of_joining(via: IpAddr) -> bool {
+        let login = device_login(DEVICE, 1).await;
+        let ghost blobs = login.1.blobs@;
+        match control().approve_adapter_or_node(login.0, login.1, &via).await {
+            Ok(approved) => {
+                let _actor = approved.actor;
+                proof {
+                    assert(blobs[0] is SS);
+                    let held = attrs(_actor);
+                    let asserted = choose|asserted: Seq<Attribute>| #[trigger] may_join(_actor, blobs, asserted);
+                    let (snapshot, admitted, authenticated) = choose|snapshot: PolicySnapshot, admitted: Actor, authenticated: Seq<Attribute>| {
+                        &&& in_force(snapshot_policy(snapshot))
+                        &&& #[trigger] rightly_identified(_actor, snapshot, blobs)
+                        &&& forall|i: int| 0 <= i < authenticated.len() ==>
+                            claim_authenticated(snapshot, blobs, #[trigger] authenticated[i])
+                        &&& #[trigger] rightly_admitted(admitted, snapshot, authenticated, asserted)
+                        &&& is_stamped(_actor, admitted)
+                    };
+                    let policy = snapshot_policy(snapshot);
+                    assert(in_force(policy));
+                    // Its blob: signed by the key of its CN, not long ago, and that key isn't revoked.
+                    match blobs[0] {
+                        AuthBlob::SS(blob) => {
+                            assert(blob_proven(snapshot, blobs[0]));
+                            assert(not_denylisted(blob.cn@));
+                            assert(exists|now: int| #[trigger] clock_read(now) && bootstrap_signed(policy, blob)
+                                && -180 <= epoch_secs(now) - blob.timestamp <= 180);
+                        },
+                        _ => {},
+                    }
+                    // A user authority could only come from a service that was asked: it showed no login.
+                    assert(held.contains_key(key::USER_AUTHORITY@) ==>
+                        queried_service(snapshot, attr_source(held[key::USER_AUTHORITY@])));
+                    // What policy judged: only what the blob proves, or the visa service saw itself.
+                    assert(forall|i: int| 0 <= i < authenticated.len() ==> attr_source(#[trigger] authenticated[i]) == "zpr"@ && {
+                        let k = attr_key(authenticated[i]);
+                        k == key::CONNECT_VIA@ || k == key::SUBSTRATE_ADDR@ || k == key::A2A_DH_PUBKEY@
+                            || k == key::DEVICE_AUTHORITY@ || k == key::CN@
+                    }) by {
+                        assert forall|i: int| 0 <= i < authenticated.len() implies attr_source(#[trigger] authenticated[i]) == "zpr"@ && {
+                            let k = attr_key(authenticated[i]);
+                            k == key::CONNECT_VIA@ || k == key::SUBSTRATE_ADDR@ || k == key::A2A_DH_PUBKEY@
+                                || k == key::DEVICE_AUTHORITY@ || k == key::CN@
+                        } by { assert(claim_authenticated(snapshot, blobs, authenticated[i])); }
+                    }
+                    // The token is all that was added since policy admitted it, and identifies it first.
+                    assert(held.remove("zpr.vs.bootstrap.ident"@) == attrs(admitted).remove("zpr.vs.bootstrap.ident"@));
+                    assert(held.contains_key("zpr.vs.bootstrap.ident"@));
+                    assert(identity_keys(_actor) == seq!["zpr.vs.bootstrap.ident"@] + identity_keys(admitted));
+                    assert(cached_addr(_actor) == cached_addr(admitted));
+                    let (approved, config, vended, own, now) = choose|approved: Actor, config: Attribute, vended: Seq<Attribute>, own: Seq<Attribute>, now: int|
+                        #[trigger] admitted_with(admitted, snapshot, authenticated, asserted, approved, config, vended, own, now);
+                    lemma_admission_spelled_out(admitted, snapshot, authenticated, asserted, approved, config, vended, own, now);
+                }
+                true
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// What [admitted_with] says, each clause spelled out.
+    proof fn lemma_admission_spelled_out(
+        actor: Actor, snapshot: PolicySnapshot, authenticated: Seq<Attribute>, asserted: Seq<Attribute>,
+        approved: Actor, config: Attribute, vended: Seq<Attribute>, own: Seq<Attribute>, now: int,
+    )
+        requires admitted_with(actor, snapshot, authenticated, asserted, approved, config, vended, own, now),
+        ensures
+            // The policy's version is one of the claims, and every service that had to be asked answered for them.
+            attr_key(config) == "zpr.config_id"@ && attr_source(config) == "zpr"@ && attr_values(config).len() == 1
+                && is_number_text(match policy_version(snapshot_policy(snapshot)) { Some(version) => version, None => 0 },
+                    attr_values(config)[0]@),
+            vended_for(snapshot, anchors_among(snapshot, authenticated.push(config)), vended),
+            // No service proves a device, or vouches for a user in another's name.
+            forall|c: Attribute| #[trigger] vended.contains(c) ==> attr_key(c) != "device.zpr.adapter.cn"@
+                && attr_key(c) != "device.zpr.authority"@
+                && (attr_key(c) == "user.zpr.authority"@ ==> queried_service(snapshot, attr_source(c))),
+            // The visa service gets its own address, and nobody else does.
+            ({
+                let known = anchors_among(snapshot, authenticated.push(config)) + vended;
+                &&& !claims_vs(known) ==> own.len() == 0
+                &&& claims_vs(known) && !claims_key(known, "zpr.addr"@) ==> own.len() == 1
+                    && attr_key(own[0]) == "zpr.addr"@
+                    && (address_in(first_text(own[0])) matches Some(addr) && own_address(addr))
+            }),
+            // Policy approved these claims at a time read then, seeing of the asserted ones only addresses.
+            clock_read(now),
+            rightly_approved(approved, snapshot_policy(snapshot),
+                anchors_among(snapshot, authenticated.push(config)) + vended + own, addresses_among(asserted), now),
+            // Without a grant it has the address policy gave it. With one, it has that, and no other was set.
+            ({
+                let claims = anchors_among(snapshot, authenticated.push(config)) + vended + own;
+                &&& !claims_key(claims, "device.zpr_addr"@) ==> attrs(actor) == attrs(approved)
+                &&& claims_key(claims, "device.zpr_addr"@) ==> exists|text: Seq<char>| #[trigger] grants_only(claims, text)
+                    && cached_addr(actor) == address_in(text) && address_in(text) is Some
+                    && (cached_addr(approved) is None || cached_addr(approved) == address_in(text))
+                    && attrs(actor).remove("zpr.addr"@) == attrs(approved).remove("zpr.addr"@)
+            }),
+            address_agrees(actor),
+            // Its authorities identify it, after what identified it before.
+            identity_keys(approved).is_prefix_of(identity_keys(actor)),
+            attrs(actor).contains_key("device.zpr.authority"@) ==> identity_keys(actor).contains("device.zpr.authority"@),
+            attrs(actor).contains_key("user.zpr.authority"@) ==> identity_keys(actor).contains("user.zpr.authority"@),
+    {
+        assert(vended_for(snapshot, anchors_among(snapshot, authenticated.push(config)), vended));
+        assert forall|c: Attribute| #[trigger] vended.contains(c) implies attr_key(c) != key::CN@
+            && attr_key(c) != key::DEVICE_AUTHORITY@
+            && (attr_key(c) == key::USER_AUTHORITY@ ==> queried_service(snapshot, attr_source(c))) by {
+            assert(may_vend(snapshot, c));
+        }
+        assert(attrs(actor).remove(key::ZPR_ADDR@).remove(key::ZPR_ADDR@) =~= attrs(actor).remove(key::ZPR_ADDR@));
+    }
+
+    /// The claims that trusted services are asked about.
+    spec fn anchors_among(snapshot: PolicySnapshot, claims: Seq<Attribute>) -> Seq<Attribute> {
+        claims.filter(|c: Attribute| is_anchor_claim(snapshot, c))
+    }
+
+    /// pdd_spot: a node that authenticates is the one its signature proves, and a node. Tells if it got in.
+    async fn spot_node_is_who_it_proves(addr: IpAddr) -> bool {
+        let (asm, timestamp, signature) = node_login().await;
+        let challenge = [b'c', b'h', b'a', b'l', b'l', b'e', b'n', b'g', b'e'];
+        match control().authenticate_node(asm, challenge.as_slice(), timestamp, DEVICE, signature.as_slice(), addr, None).await {
+            Ok(approved) => {
+                proof {
+                    let (blob, asserted) = choose|blob: SelfSignedBlob, asserted: Seq<Attribute>|
+                        is_blob_of(blob, DEVICE@, challenge@, timestamp, signature@)
+                        && #[trigger] may_join(approved.actor, seq![AuthBlob::SS(blob)], asserted);
+                    let blobs = seq![AuthBlob::SS(blob)];
+                    assert(blobs[0] == AuthBlob::SS(blob));
+                    // What was signed is what the node presented, each part of it.
+                    assert(blob.cn@ == DEVICE@ && blob.challenge@ == challenge@);
+                    assert(blob.timestamp == timestamp && blob.signature@ == signature@);
+                    // So it is the presented timestamp that is not long ago.
+                    let snapshot = choose|snapshot: PolicySnapshot| #[trigger] rightly_identified(approved.actor, snapshot, blobs);
+                    assert(blob_proven(snapshot, blobs[0]));
+                    assert(exists|now: int| #[trigger] clock_read(now) && -180 <= epoch_secs(now) - timestamp <= 180);
+                }
+                runtime_assert(approved.actor.is_node());
+                runtime_assert(has_cn(&approved.actor, DEVICE));
+                true
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// pdd_refute: a node's blob doesn't have another timestamp than the node presented.
+    #[cfg(pdd_refute = "another_timestamp")]
+    #[test]
+    fn refute_another_timestamp() {
+        let bytes = [1u8, 2];
+        let blob = signed_blob(DEVICE, bytes.as_slice(), 1000, bytes.as_slice());
+        runtime_assert(blob.timestamp == 1001); // must fail: another_timestamp
+    }
+
+    // TRUSTED: test fixture; a policy of version 7.
+    #[verifier::external_body]
+    fn seventh() -> (policy: Arc<Policy>)
+        ensures policy_version(*policy) == Some(7u64),
+    {
+        let container = crate::assembly::tests::make_policy("2024-01-01T00:00:00Z", 7, None);
+        let loaded = crate::loaded_policy::LoadedPolicy::from_container(container.into(), &config::POLICY_MIN_VERSION).unwrap();
+        loaded.policy()
+    }
+
+    /// pdd_spot: the version claim has one value, the policy's version.
+    #[test]
+    fn spot_version_claim() {
+        let claim = version_claim(&seventh());
+        runtime_assert(claim.get_value().len() == 1);
+        proof { assert(is_number_text(7, attr_values(claim)[0]@)); }
+    }
+
+    /// pdd_refute: a policy that has a version isn't recorded as version 0.
+    #[cfg(pdd_refute = "version_is_zero")]
+    #[test]
+    fn refute_version_is_zero() {
+        runtime_assert(version_claim(&seventh()).is_single_value("0")); // must fail: version_is_zero
+    }
+
+    /// pdd_refute: what this path lets in is no adapter.
+    #[cfg(pdd_refute = "adapter_as_node")]
+    async fn refute_adapter_as_node() {
+        let (asm, timestamp, signature) = node_login().await;
+        let challenge = [b'c', b'h', b'a', b'l', b'l', b'e', b'n', b'g', b'e'];
+        let addr = address("fd5a:5052::1");
+        if let Ok(approved) = control().authenticate_node(asm, challenge.as_slice(), timestamp, DEVICE, signature.as_slice(), addr, None).await {
+            runtime_assert(!approved.actor.is_node()); // must fail: adapter_as_node
+        }
+    }
+
+    } // verus!
+
+    const HERE: IpAddr = IpAddr::V6(config::VS_ZPR_ADDR);
+
+    // Each also checks that the example reached its assertions.
+
+    #[tokio::test]
+    async fn run_spot_device_is_who_it_proves() {
+        assert!(spot_device_is_who_it_proves(HERE).await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_visa_service_at_its_address() {
+        assert!(spot_visa_service_at_its_address(HERE).await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_user_gets_no_claimed_cn() {
+        assert!(spot_user_gets_no_claimed_cn(HERE).await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_one_blob_for_the_device() {
+        spot_one_blob_for_the_device(HERE).await;
+    }
+
+    #[tokio::test]
+    async fn run_spot_every_clause_of_joining() {
+        assert!(spot_every_clause_of_joining(HERE).await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_node_is_who_it_proves() {
+        assert!(spot_node_is_who_it_proves("fd5a:5052::7".parse().unwrap()).await);
+    }
+
+    // ---- The trusted code beneath ----
+
+    #[test]
+    fn test_device_authority() {
+        let claim = device_authority();
+        assert_eq!(
+            (claim.get_key(), claim.get_source()),
+            (key::DEVICE_AUTHORITY, "zpr")
+        );
+        assert_eq!(
+            claim.get_single_value().unwrap(),
+            key::AUTHORITY_METHOD_BOOTSTRAP
+        );
+        // Far beyond any session: a bootstrap authentication doesn't expire.
+        assert!(claim.get_expires() > SystemTime::now() + config::VS_AUTH_EXPIRATION / 2);
+    }
+
+    #[test]
+    fn test_version_claim() {
+        assert_eq!(version_claim(&seventh()).get_single_value().unwrap(), "7");
+        // A policy without a version.
+        assert_eq!(version_claim(&no_keys()).get_single_value().unwrap(), "0");
+    }
+
+    #[test]
+    fn test_signed_blob() {
+        let blob = signed_blob(DEVICE, b"challenge", 1000, b"signature");
+        assert_eq!((blob.cn.as_str(), blob.timestamp), (DEVICE, 1000));
+        assert_eq!(
+            (blob.challenge.as_slice(), blob.signature.as_slice()),
+            (&b"challenge"[..], &b"signature"[..])
+        );
+    }
+
+    #[test]
+    fn test_address_claim() {
+        for text in ["fd5a:5052::1", "::ffff:10.0.0.1", "10.0.0.1"] {
+            let addr: IpAddr = text.parse().unwrap();
+            let claim = address_claim(&addr);
+            assert_eq!(claim.get_key(), key::ZPR_ADDR);
+            assert_eq!(parse_address(claim.get_single_value().unwrap()), Some(addr));
+        }
+        assert_eq!(parse_address("fd5a::g"), None);
+    }
+
+    #[test]
+    fn test_unix_secs() {
+        assert_eq!(unix_secs(at(1000) + Duration::from_millis(999)), 1000);
+        assert_eq!(
+            unix_secs(SystemTime::UNIX_EPOCH - Duration::from_secs(5)),
+            0
+        );
+    }
+
+    #[test]
+    fn test_stamp_ident() {
+        let mut actor = actor_of(false, DEVICE, Some(HERE));
+        actor.add_identity_key(usize::MAX, key::CN).unwrap();
+        let before = actor.clone();
+        stamp_ident(&control(), &mut actor, DEVICE).unwrap();
+        let keys: Vec<&String> = actor.identity_keys_iter().collect();
+        assert_eq!(keys, [ATTR_KEY_VS_IDENT, key::CN]);
+        assert_eq!(actor.get_zpr_addr(), before.get_zpr_addr());
+        assert!(actor.remove_attribute(ATTR_KEY_VS_IDENT).is_some());
+        assert_eq!(actor, before);
+    }
+
+    #[tokio::test]
+    async fn test_connection_claims() {
+        let own = |claims: &[Attribute]| {
+            let allowed = [key::CONNECT_VIA, key::SUBSTRATE_ADDR, key::A2A_DH_PUBKEY];
+            claims
+                .iter()
+                .all(|c| c.get_source() == "zpr" && allowed.contains(&c.get_key()))
+        };
+        let (asm, req) = device_login(DEVICE, 1).await;
+        let claims = adapter_connection(&req, &HERE);
+        assert!(own(&claims) && claims.len() == 3);
+        let key = PublicKey::new(&[7u8; 32]);
+        let claims = node_connection(&asm, &HERE, DEVICE, Some(&key))
+            .await
+            .unwrap();
+        assert!(own(&claims) && !claims.is_empty());
+    }
+
+    /// The trusted login wrapper's promise: whatever a provider's token says, no claim is a CN or a device authority, and
+    /// the user authority names the provider.
+    #[tokio::test]
+    async fn test_login_claims() {
+        let (asm, req) = user_login().await;
+        let [AuthBlob::Oidc(blob)] = req.blobs.as_slice() else {
+            panic!("one login");
+        };
+        let claims = authenticate_user(&control(), &current_snapshot(&asm), blob)
+            .await
+            .unwrap();
+        assert!(
+            claims
+                .iter()
+                .all(|c| c.get_key() != key::CN && c.get_key() != key::DEVICE_AUTHORITY)
+        );
+        let authority = claims
+            .iter()
+            .find(|c| c.get_key() == key::USER_AUTHORITY)
+            .unwrap();
+        assert_eq!(
+            (
+                authority.get_source(),
+                authority.get_single_value().unwrap()
+            ),
+            ("google", "google")
+        );
+    }
+
+    /// The visa service's own adapter joins at the address `vs_addr` configures, not only at the default one.
+    #[tokio::test]
+    async fn test_visa_service_joins_at_the_configured_address() {
+        let (private, public) = gen_rsa_test_keypair();
+        let mut asm = crate::assembly::tests::new_assembly_for_tests(None).await;
+        let configured = address("fd5a:5052::9");
+        asm.config.core.vs_addr = Some(configured);
+        let asm = Arc::new(asm);
+        install_bootstrap_policy(&asm, config::VS_CN, &public).await;
+        let blobs = vec![make_valid_ss_blob(&private, config::VS_CN)];
+        let approved = control()
+            .approve_adapter_or_node(asm, make_connect_request(blobs, config::VS_CN), &HERE)
+            .await
+            .unwrap();
+        assert_eq!(approved.actor.get_zpr_addr(), Some(&configured));
+    }
+
+    /// A CN claim without exactly one value is refused, even if its first value is the blob's CN.
+    #[test]
+    fn test_cn_claim_needs_exactly_one_value() {
+        let blob = unsigned(DEVICE, 1000);
+        for values in [vec![], vec![DEVICE, "other.zpr"]] {
+            let claims = [Attribute::builder(key::CN).values(values)];
+            let err = control()
+                .authenticate_ss_blob_at(&no_keys(), &blob, &claims, at(1000))
+                .unwrap_err();
+            assert!(
+                matches!(&err, ServiceError::AuthenticationFailed(why) if why.contains("cn mismatch")),
+                "{err}"
+            );
+        }
     }
 }

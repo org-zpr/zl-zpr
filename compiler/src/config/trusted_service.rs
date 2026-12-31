@@ -140,8 +140,7 @@ fn parse_return_mappings(
     for ra in raw {
         let m = parse_attribute_mapping(ra)
             .map_err(|e| err_config!("trusted_service {}: {}", ts_id, e))?;
-        let name = m.attr.get_name();
-        if !is_default && (name == "zpr" || name.starts_with("zpr.")) {
+        if !is_default && m.attr.is_reserved_for_zpr() {
             return Err(err_config!(
                 "trusted_service {}: attribute '{}' is reserved for ZPR",
                 ts_id,

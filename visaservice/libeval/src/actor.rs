@@ -186,10 +186,6 @@ impl Actor {
         }
     }
 
-    pub fn get_cn(&self) -> Option<&str> {
-        self.single(key::CN)
-    }
-
     pub fn get_zpr_addr(&self) -> Option<&IpAddr> {
         self.zpr_addr.as_ref()
     }
@@ -238,6 +234,21 @@ impl Actor {
                 !values.is_empty() && values[0].as_str() == ROLE_NODE
             }
             None => false,
+        }
+    }
+
+    /// The CN, if the actor has one.
+    pub fn get_cn(&self) -> (cn: Option<&str>)
+        ensures
+            cn is Some == actor_cn(attrs(*self)) is Some,
+            cn matches Some(cn) ==> actor_cn(attrs(*self)) == Some(cn@),
+    {
+        match self.get_attribute(key::CN) {
+            Some(attr) => {
+                let values = attr.get_value();
+                if values.is_empty() { None } else { Some(values[0].as_str()) }
+            }
+            None => None,
         }
     }
 
@@ -1094,6 +1105,16 @@ mod tests {
         for key in [key::ZPR_ADDR, key::ROLE] {
             assert_eq!(actor.get_attribute(key), before.get_attribute(key));
         }
+        // The cached address follows the address attribute, and nothing else moves it.
+        let first = "fd5a::1".parse().unwrap();
+        assert_eq!(actor.get_zpr_addr(), Some(&first));
+        actor.set_services(HashSet::from(["web".to_string()]));
+        actor.set_services(HashSet::new());
+        assert_eq!(actor.get_zpr_addr(), Some(&first));
+        let mut moved = actor.clone();
+        moved.add_attribute(attr(key::ZPR_ADDR, "fd5a::2")).unwrap();
+        assert_eq!(moved.get_zpr_addr(), Some(&"fd5a::2".parse().unwrap()));
+        assert_eq!(Actor::new().get_zpr_addr(), None);
         assert_eq!(actor.attrs_iter().count(), 3);
         assert!(actor.identity_keys_iter().eq(before.identity_keys_iter()));
     }
@@ -1248,6 +1269,42 @@ mod expiry_spots {
     fn refute_authentication_outlives_identity() {
         let expiry = runs_out(at(1500), at(1200));
         runtime_assert(!(expiry < at(1500))); // must fail: authentication_outlives_identity
+    }
+
+    } // verus!
+}
+
+/// Examples of the CN an actor goes by.
+#[cfg(test)]
+mod cn_spots {
+    use super::*;
+    use crate::attribute::stamp;
+    use vstd::pervasive::runtime_assert;
+
+    verus! {
+
+    /// An actor with this CN and no other attribute.
+    fn named(cn: &str) -> (actor: Actor)
+        ensures actor_cn(attrs(actor)) == Some(cn@),
+    {
+        proof { lemma_distinct_keys(); }
+        let mut actor = Actor::new();
+        actor.add_attribute(stamp(key::CN, cn)).unwrap();
+        actor
+    }
+
+    /// pdd_spot: an actor goes by its CN, and one without a CN has none.
+    #[test]
+    fn spot_cn() {
+        runtime_assert(named("a.zpr").get_cn().unwrap() == "a.zpr");
+        runtime_assert(Actor::new().get_cn().is_none());
+    }
+
+    /// pdd_refute: an actor doesn't go by another CN.
+    #[cfg(pdd_refute = "another_cn")]
+    #[test]
+    fn refute_another_cn() {
+        runtime_assert(named("a.zpr").get_cn().unwrap() == "b.zpr"); // must fail: another_cn
     }
 
     } // verus!

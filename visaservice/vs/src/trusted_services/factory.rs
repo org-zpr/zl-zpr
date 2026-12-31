@@ -143,6 +143,18 @@ pub fn trusted_service_definitions(
                 service.id
             )));
         };
+        // The compiler refuses this too. Checked again here, since approval keeps the last claim of each key: a
+        // service could replace the CN or authority that a login proved.
+        if let Some(mapping) = trusted_service
+            .returns_attrs
+            .iter()
+            .find(|mapping| mapping.attr.is_reserved_for_zpr())
+        {
+            return Err(ServiceError::Param(format!(
+                "trusted service '{}': attribute '{}' is reserved for ZPR",
+                service.id, mapping.zpr_attr_spec
+            )));
+        }
         if api == TS_API_OIDC {
             let Some(cfg) = &trusted_service.oidc else {
                 return Err(ServiceError::Param(format!(
@@ -372,6 +384,39 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A trusted service of any kind that maps to an attribute only ZPR may set is refused, as the compiler refuses it:
+    /// it could overwrite the CN or authority that a login proved. A tag is not one, whatever its key starts with.
+    #[test]
+    fn test_reserved_attributes_are_refused() {
+        let definitions = |api: &str, mapping: &str| {
+            let policy = if api == TS_API_OIDC {
+                make_oidc_policy("svc", 300, &[mapping], &[], make_test_oidc_config())
+            } else {
+                make_trusted_service_policy("svc", api, Some(3600), &[mapping])
+            };
+            trusted_service_definitions(&policy_from_container(policy)).map(|found| found.len())
+        };
+        for api in [TS_API_FILE, TS_API_OIDC, TS_API_ATTR_QUERY] {
+            for reserved in [
+                "device.zpr.adapter.cn",
+                "user.zpr.authority{}",
+                "device.zpr",
+            ] {
+                let err = definitions(api, &format!("x -> {reserved}")).unwrap_err();
+                assert!(
+                    err.to_string().contains("reserved for ZPR"),
+                    "{api} {reserved}: {err}"
+                );
+            }
+        }
+        for allowed in ["user.role", "device.zpr_addr", "#user.lazy"] {
+            assert_eq!(
+                definitions(TS_API_FILE, &format!("x -> {allowed}")).unwrap(),
+                1
+            );
+        }
     }
 
     /// zl-zipline#240: the bind address handed to `build_services` reaches the

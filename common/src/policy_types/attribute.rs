@@ -364,6 +364,13 @@ impl Attribute {
         &self.name
     }
 
+    /// Whether the attribute is in the `zpr.` sub-namespace of its domain (`device.zpr.adapter.cn`,
+    /// `user.zpr.authority`), which ZPR owns: a trusted service that could return such an attribute
+    /// could forge an identity or an authentication marker.
+    pub fn is_reserved_for_zpr(&self) -> bool {
+        self.name == "zpr" || self.name.starts_with("zpr.")
+    }
+
     pub fn is_single_valued(&self) -> bool {
         self.attr_type == AttrT::SingleValued
     }

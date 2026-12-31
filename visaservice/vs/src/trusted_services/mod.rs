@@ -631,6 +631,26 @@ mod derive_tests {
         ));
     }
 
+    /// No store is asked about the visa service's own actor, so one that is
+    /// down doesn't stop it. A CN that a store vended makes nobody the visa
+    /// service.
+    #[tokio::test]
+    async fn test_enrich_asks_nothing_about_the_visa_service() {
+        let down = store("down", Vec::new(), true);
+        let services: Vec<std::sync::Arc<dyn TrustedServiceInterface>> = vec![down.clone()];
+        let own = Attribute::builder(key::CN).value(crate::config::VS_CN);
+        let enrichment = enrich(&services, &[key::CN], &[own], 7).await.unwrap();
+        assert!(enrichment.attrs.is_empty() && enrichment.sources.is_empty());
+        assert_eq!(enrichment.fetched_at, 7);
+        assert!(down.asked.lock().unwrap().is_empty(), "no store is asked");
+
+        let vended = attr("down", key::CN, crate::config::VS_CN, 600);
+        assert!(matches!(
+            enrich(&services, &[key::CN], &[vended], 7).await,
+            Err(ServiceError::AttributesIndeterminate(_))
+        ));
+    }
+
     /// No store is asked by a credential-borne claim that has expired.
     #[tokio::test]
     async fn test_enrich_refuses_an_expired_credential_identity() {

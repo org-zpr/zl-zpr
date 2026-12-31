@@ -919,6 +919,9 @@ for every policy, actor and packet:
 | `VisaMgr::actualize_visa_for_target_node` (`vs`) | A node's copy has the visa's id and expiry. It grants what the visa grants or, on a node that only forwards, nothing. |
 | `judged_for_visa` (`vs`) | A decision gets an actor only if its attributes are fresh, and learns until when. Its login claims (OIDC) that are not fresh are marked expired, and nothing else about it changes. An actor that is not stored, or is the visa service's own, is never looked up and taken as it is. |
 | `freshness::State`, what is known of every actor's attributes (`vs`) | An actor is fresh only if its attributes were fetched from every service policy declares, by the identities it has now; no change recorded for the actor, for an identity it was looked up by, or for a service is later than the fetch; the login claims it was looked up by still stood; and the answers are still valid. The cleanup of old change notices never hides a change, and never makes an actor with a valid answer unknown. An actor is refused wrongly only if its fetch began before a notice that was cleaned up; it is then fetched again. |
+| `approve_adapter_or_node`, `authenticate_node`: who may join, as whom (`vs`) | Every blob the peer presents is proven, there is at least one, and at most one is for the device and one for the user. A device's blob is signed by the key policy has for its CN, within 180 seconds of now, and that CN is not on the denylist. The actor has a CN and a device authority exactly if such a blob proves them, and then that CN: a CN the peer only claims is never the actor's. Its user authority is from the provider that proved the login, or from a service that was asked. Everything is judged under one policy that was in force. `authenticate_node` lets in only nodes, and the blob it proves is exactly the CN, challenge, timestamp and signature it was given. The visa service's own adapter joins through `approve_adapter_or_node` only at the visa service's address. |
+| `approve_endpoint` (`vs`) | Policy admits the actor (`approve_connection`) on exactly these claims: what the login proved, what the trusted services return for that (none is asked about the visa service itself), the policy's version (0 if it has none) and, for the visa service only, its own address. Of what the peer merely asserts, policy sees only addresses. If the trusted services grant an address, all their grants name the same one, it agrees with a pinned one, and the actor gets it. |
+| `assign_address`, `place`: at which address (`vs`) | An actor gets the address it carries exactly if it may have it. If a live actor holds the address, only a node with the same CN may come back to it, or the visa service to its own. If nobody does, it must be a ZPR address outside the pools, and the visa service's is only for the visa service. An actor whose session at the address was proven keeps it. One that carries no address gets one from the pool for its role, reported as drawn so that a join that fails returns it. |
 | `Actor::get_authentication_expiration` | Authentication ends with the first to expire of the device's authority, the user's authority and the identity attributes the actor holds. |
 
 **Proven means "matches the contract", not "secure".** The contracts state the
@@ -946,6 +949,16 @@ Not proven:
   invalidate, before it reads the visa set, and holding it until it is applied. Tests
   check that for each operation; no proof does.
 - Which live visas an operation judges, and that it revokes those it must.
+- That a refused peer should have been refused, except by `assign_address`. The proofs of joining say only when a peer
+  may get in.
+- What joining reads and calls: the RSA check of a blob's signature, the check of a login's
+  token (`authenticate_oidc_blob`), what the trusted services return, the denylist, the actor
+  store, and the draw from the pool. The proofs name what each returned, and assume that it is
+  right. They also assume that no trusted service returns a CN or a device authority, or a user
+  authority other than its own: installing a policy whose service maps to one is refused.
+- That the challenge in a blob is fresh. The node that issued it checks that; here only the
+  180 seconds are proven.
+- The renewal of a session, and the visa service's own start (`authenticate_visa_service`).
 - Anything else in `vs`, such as the delivery of visas to the other nodes on the path.
 - The lifetime of a bootstrap visa, a fixed 5 minutes: it is granted before the actor
   is authenticated, so `compute_expiration` plays no part.

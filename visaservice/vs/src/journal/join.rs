@@ -18,15 +18,16 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 
-use libeval::actor::Actor;
+use libeval::actor::{Actor, Role};
 use libeval::attribute::{Attribute, key};
 use tracing::{debug, info, warn};
+use vstd::prelude::*;
 
 use super::reauthorize;
 use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
 use crate::connection_control::{
-    AddrAssignment, AddrClaim, Approved, assign_address, attributes_dropped,
+    AddrAssignment, AddrClaim, Approved, assign_address, attributes_dropped, own_addr,
 };
 use crate::counters::CounterType;
 use crate::db::{
@@ -34,6 +35,11 @@ use crate::db::{
 };
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
+use crate::net_mgr::NetMgr;
+#[cfg(verus_only)]
+use crate::verus_specs::*;
+#[cfg(verus_only)]
+use libeval::verus_specs::*;
 
 use libeval::policy::LinkDescription;
 
@@ -357,6 +363,8 @@ fn joining_actor(approved: &Actor, addr: IpAddr, session: Option<u64>) -> Actor 
     actor
 }
 
+verus! {
+
 /// Where a plan places an approved actor ([place]).
 pub(super) struct Placed {
     /// Its address.
@@ -377,23 +385,16 @@ pub(super) struct Placed {
 /// ## Errors
 /// The outcome that refuses the operation: the address's holder cannot be
 /// read, the actor may not have the address, or the pool has none left.
-pub(super) fn place(asm: &Assembly, approved: &Approved) -> Result<Placed, Outcome> {
+pub(super) fn place(asm: &Assembly, approved: &Approved) -> (result: Result<Placed, Outcome>)
+    ensures
+        // The actor gets the address it carries only if it may have it, else one from the pool for its role.
+        result matches Ok(placed) ==> rightly_placed(approved.actor, placed.addr, placed.drawn, placed.holder),
+{
     let actor = &approved.actor;
-    let cn = actor.get_cn().unwrap_or_default();
-    // A record that does not decode keeps its address reserved: only an
-    // absent one is no holder.
-    let holder = match actor
-        .get_zpr_addr()
-        .map(|addr| asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(addr))
-    {
-        None | Some(Err(StoreError::NotFound(_))) => None,
-        Some(Ok(holder)) => Some(holder),
-        Some(Err(e)) => {
-            warn!(target: JOURNAL, "the actor at the address {cn} carries cannot be read: {e}");
-            return Err(Outcome::Rejected(
-                "the address's current holder cannot be read".into(),
-            ));
-        }
+    let cn = actor.get_cn().unwrap_or("");
+    let holder = match actor.get_zpr_addr() {
+        Some(addr) => holder_of(asm, addr, cn)?,
+        None => None,
     };
     let claim = AddrClaim {
         endpoint_cn: cn,
@@ -401,24 +402,66 @@ pub(super) fn place(asm: &Assembly, approved: &Approved) -> Result<Placed, Outco
         renewal_of: None,
         holder: holder.as_ref(),
     };
-    let (addr, drawn) = match assign_address(actor, &claim, asm.config.get_vs_addr(), &asm.net_mgr)
-    {
+    let (addr, drawn) = match assign_address(actor, &claim, own_addr(asm), net_mgr(asm)) {
         Ok(AddrAssignment::Carried(addr)) => (addr, None),
-        Ok(AddrAssignment::Pool(role)) => match asm.net_mgr.get_next_zpr_addr(&role) {
-            Ok(addr) => (addr, Some(addr)),
-            Err(e) => {
-                warn!(target: JOURNAL, "no ZPR address for {cn}: {e}");
-                return Err(Outcome::Rejected("no address is free".into()));
-            }
-        },
-        Err(e) => return Err(Outcome::Rejected(format!("{e}"))),
+        Ok(AddrAssignment::Pool(role)) => {
+            let addr = draw(asm, &role, cn)?;
+            (addr, Some(addr))
+        }
+        Err(e) => return Err(rejected(&e)),
     };
-    Ok(Placed {
-        addr,
-        drawn,
-        holder,
+    Ok(Placed { addr, drawn, holder })
+}
+
+/// The actor that memory holds at the address, if any.
+///
+/// ## Errors
+/// The record there does not decode: it keeps its address reserved, since
+/// only an absent one is no holder.
+// TRUSTED: reads the actor store; the contract only names the answer.
+#[verifier::external_body]
+fn holder_of(asm: &Assembly, addr: &IpAddr, cn: &str) -> (result: Result<Option<Actor>, Outcome>)
+    ensures result matches Ok(holder) ==> held_by(*addr, holder),
+{
+    match asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(addr) {
+        Ok(holder) => Ok(Some(holder)),
+        Err(StoreError::NotFound(_)) => Ok(None),
+        Err(e) => {
+            warn!(target: JOURNAL, "the actor at the address {cn} carries cannot be read: {e}");
+            Err(Outcome::Rejected("the address's current holder cannot be read".into()))
+        }
+    }
+}
+
+/// An address from the pool for the role.
+///
+/// ## Errors
+/// The pool has none left.
+// TRUSTED: draws from the pool, whose tests check that it hands out no address twice; the contract only names the draw.
+#[verifier::external_body]
+fn draw(asm: &Assembly, role: &Role, cn: &str) -> (result: Result<IpAddr, Outcome>)
+    ensures result matches Ok(addr) ==> drawn_for(*role, addr),
+{
+    asm.net_mgr.get_next_zpr_addr(role).map_err(|e| {
+        warn!(target: JOURNAL, "no ZPR address for {cn}: {e}");
+        Outcome::Rejected("no address is free".into())
     })
 }
+
+/// The refusal for an address the actor may not have.
+// TRUSTED: builds the outcome, whose text no proof depends on.
+#[verifier::external_body]
+fn rejected(why: &ServiceError) -> Outcome {
+    Outcome::Rejected(format!("{why}"))
+}
+
+// TRUSTED: returns a field.
+#[verifier::external_body]
+fn net_mgr(asm: &Assembly) -> &NetMgr {
+    &asm.net_mgr
+}
+
+} // verus!
 
 /// Return `drawn`, an address a plan drew from the pool for an operation
 /// that was not applied.
@@ -1247,5 +1290,101 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(joined.is_ok(), "{joined:?}");
+    }
+}
+
+/// Examples of the address an actor gets when it joins (see `libeval/AGENTS.md`).
+#[cfg(test)]
+mod place_spots {
+    use super::*;
+    use crate::connection_control::join_spots::{actor_of, address, approved_as};
+    use vstd::pervasive::runtime_assert;
+
+    verus! {
+
+    // TRUSTED: test fixture.
+    #[verifier::external_body]
+    async fn assembly() -> Assembly {
+        crate::assembly::tests::new_assembly_for_tests(None).await
+    }
+
+    /// pdd_spot: an actor gets the address it carries, and nothing is drawn. Tells if it got one.
+    async fn spot_carried_address() -> bool {
+        let (asm, addr) = (assembly().await, address("fd5a:5052:9::7"));
+        let approved = approved_as(actor_of(true, "node.zpr", Some(addr)));
+        match place(&asm, &approved) {
+            Ok(placed) => {
+                proof {
+                    // Whoever holds it now, the actor may have it: nobody does, or a node with its CN.
+                    assert(held_by(addr, placed.holder));
+                    assert(exists|vs_addr: IpAddr| #[trigger] own_address(vs_addr) && match placed.holder {
+                        Some(holder) => is_node_actor(attrs(holder)) && actor_cn(attrs(holder)) == Some("node.zpr"@)
+                            || addr == vs_addr && "node.zpr"@ == "vs.zpr"@,
+                        None => in_zpr_network(addr) && !in_a_pool(addr) && (addr == vs_addr ==> "node.zpr"@ == "vs.zpr"@),
+                    });
+                }
+                runtime_assert(placed.drawn.is_none());
+                proof { assert(placed.addr == addr); }
+                true
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// pdd_spot: an actor that carries no address gets one from the pool for its role, reported as drawn. Tells if both a
+    /// node and an adapter got one.
+    async fn spot_drawn_address() -> bool {
+        let asm = assembly().await;
+        let (node, adapter) = (approved_as(actor_of(true, "node.zpr", None)), approved_as(actor_of(false, "a.zpr", None)));
+        match (place(&asm, &node), place(&asm, &adapter)) {
+            (Ok(node), Ok(adapter)) => {
+                proof {
+                    assert(drawn_for(Role::Node, node.addr) && node.drawn == Some(node.addr));
+                    assert(drawn_for(Role::Adapter, adapter.addr) && adapter.drawn == Some(adapter.addr));
+                }
+                runtime_assert(node.drawn.is_some() && node.holder.is_none());
+                runtime_assert(adapter.drawn.is_some() && adapter.holder.is_none());
+                true
+            },
+            _ => false,
+        }
+    }
+
+    /// pdd_refute: a drawn address isn't kept secret, or a failed join would never return it.
+    #[cfg(pdd_refute = "draw_unreported")]
+    async fn refute_draw_unreported() {
+        let asm = assembly().await;
+        if let Ok(placed) = place(&asm, &approved_as(actor_of(false, "a.zpr", None))) {
+            runtime_assert(placed.drawn.is_none()); // must fail: draw_unreported
+        }
+    }
+
+    } // verus!
+
+    // Each also checks that the example reached its assertions.
+
+    #[tokio::test]
+    async fn run_spot_carried_address() {
+        assert!(spot_carried_address().await);
+    }
+
+    #[tokio::test]
+    async fn run_spot_drawn_address() {
+        assert!(spot_drawn_address().await);
+    }
+
+    /// The trusted read of the actor store: it names the actor at the address, and nobody at a free one.
+    #[tokio::test]
+    async fn test_holder_of() {
+        let asm = std::sync::Arc::new(assembly().await);
+        let addr = address("fd5a:5052:9::7");
+        assert!(holder_of(&asm, &addr, "cn").unwrap().is_none());
+        let node = actor_of(true, "node.zpr", Some(addr));
+        super::tests::join_actor(&asm, &node, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let holder = holder_of(&asm, &addr, "cn").unwrap().unwrap();
+        assert_eq!(holder.get_cn(), Some("node.zpr"));
     }
 }

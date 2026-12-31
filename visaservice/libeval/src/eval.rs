@@ -664,6 +664,8 @@ impl EvalContext {
                 #[trigger] clock_read(now) && rightly_approved(
                     result->Ok_0, self.spec_policy(), claims@, asked_addresses(unauthenticated_claims), now,
                 ),
+            // The address it keeps beside its attributes is that of its address attribute.
+            result matches Ok(actor) ==> address_agrees(actor),
     {
         let Some(authenticated_claims) = authenticated_claims else {
             return Err(no_authenticated_claims());
@@ -717,6 +719,7 @@ impl EvalContext {
         for i in 0..final_claims.len()
             invariant
                 identity_keys(actor) == Seq::<Seq<char>>::empty(),
+                address_agrees(actor),
                 // The actor holds the valid claims looked at so far, the last one of each key.
                 attrs(actor) == committed(final_claims@.take(i as int)),
         {
@@ -747,6 +750,7 @@ impl EvalContext {
         let vinst = self.policy.get_vinst().to_string();
         actor.add_attribute(stamp(key::VINST, vinst.as_str())).unwrap();
         let ghost stamped = attrs(actor);
+        let ghost address = cached_addr(actor);
         proof { assert(is_number_text(policy_vinst(self.spec_policy()), vinst@)); }
         proof {
             assert forall|text: Seq<char>| #[trigger] hosts(stamped, text) == some_grants(matched, text) by {
@@ -787,6 +791,7 @@ impl EvalContext {
             invariant
                 held == (|k: Seq<char>| stamped.contains_key(k)),
                 attrs(actor) == stamped,
+                cached_addr(actor) == address,
                 identified == (identity_keys(actor).len() > 0),
                 // The actor's identity keys are those looked at so far that it holds.
                 identity_keys(actor) == views(ikeys@).take(i as int).filter(held),
@@ -908,7 +913,7 @@ impl EvalContext {
 }
 
 /// Appends the claims to `all`.
-fn push_claims(all: &mut Vec<Attribute>, claims: &[Attribute])
+pub fn push_claims(all: &mut Vec<Attribute>, claims: &[Attribute])
     ensures final(all)@ == old(all)@ + claims@,
 {
     let ghost before = all@;
@@ -3403,6 +3408,8 @@ mod join_spots {
         }
         match ctx.approve_connection(Some(claims), asked) {
             Ok(actor) => {
+                // The address beside its attributes is the pinned one's.
+                proof { assert(cached_addr(actor) == address_in(first_text(attrs(actor)[key::ZPR_ADDR@]))); }
                 runtime_assert(actor.is_node());
                 runtime_assert(actor.provides("web"));
                 runtime_assert(actor.has_attribute_named(key::ZPR_ADDR));
@@ -3424,6 +3431,7 @@ mod join_spots {
         }
         match ctx.approve_connection(Some(claims), asked) {
             Ok(actor) => {
+                proof { assert(cached_addr(actor) is None); }
                 runtime_assert(actor.is_node());
                 runtime_assert(!actor.has_attribute_named(key::ZPR_ADDR));
             }

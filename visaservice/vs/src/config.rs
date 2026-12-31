@@ -9,7 +9,15 @@ use std::time::Duration;
 
 use crate::error::ServiceError;
 
-pub const VS_CN: &str = "vs.zpr";
+vstd::prelude::verus! {
+
+/// The CN of the visa service.
+pub const VS_CN: &'static str = "vs.zpr";
+
+/// Maximum allowed clock skew allowed during node authentication, in seconds.
+pub const MAX_CLOCK_SKEW_SECS: u64 = 180;
+
+} // verus!
 
 pub const DEFAULT_API_KEYS_FILE: &str = "vs_keys.toml";
 
@@ -115,9 +123,6 @@ pub const VALKEY_LOCK_RETRY_SECS: Duration = Duration::from_secs(5);
 pub const VS_ZPR_ADDR: Ipv6Addr = Ipv6Addr::new(
     0xfd5a, 0x5052, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0001, // fd5a:5052::1
 );
-
-/// Maximum allowed clock skew allowed during node authentication, in seconds.
-pub const MAX_CLOCK_SKEW_SECS: u64 = 180;
 
 /// Lifetime of a visa-service-minted OIDC login nonce (`getLoginNonce`,
 /// zl-zipline#232), in seconds. Long enough for an interactive browser login.

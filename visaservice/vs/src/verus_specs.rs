@@ -4,14 +4,18 @@
 //! Each spec of outside code is an assumption, so it has a `// TRUSTED: <why>` comment directly above it. Specs of the
 //! types `libeval` uses too (packets, hits, addresses, times) are in its own spec module.
 use crate::assembly::Assembly;
+use crate::config::{MAX_CLOCK_SKEW_SECS, VS_CN};
+use crate::connection_control::{ATTR_KEY_VS_IDENT, AddrClaim, ConnectionControl};
 use crate::db::VisaMetadata;
 use crate::error::ServiceError;
 use crate::freshness::{Change, Current, Enrichment, Freshness, Identity, Input, Stamp, State};
+use crate::journal::Outcome;
 use crate::journal::mark::{Invalidation, Reading, Scope as MarkScope, VisaReach};
+use crate::net_mgr::NetMgr;
 use crate::policy_mgr::PolicySnapshot;
 use crate::visa_mgr::{VisaMgr, VisaWithMetadata};
 use crate::visareq_worker::{Judged, VisaLifetimes};
-use libeval::actor::Actor;
+use libeval::actor::{Actor, Role};
 use libeval::attribute::{Attribute, key};
 use libeval::compolicy::CPolicy;
 use libeval::eval_result::{Direction, Hit};
@@ -26,8 +30,9 @@ use vstd::laws_eq::{obeys_concrete_eq, obeys_deep_eq};
 use vstd::prelude::*;
 use vstd::std_specs::{cmp::PartialEqSpec, hash::*};
 use zpr::vsapi_types::{
-    CommFlag, Constraints, DenyCode, DockPep, DockPepType, EndpointT, FwdPep, IcmpPep, KeySet,
-    PacketDesc, TcpUdpPep, Visa, VisaType,
+    AuthBlob, AuthCodeBlob, ChallengeAlg, Claim, CommFlag, ConnectRequest, Constraints, DenyCode,
+    DockPep, DockPepType, EndpointT, FwdPep, IcmpPep, KeySet, OidcBlob, PacketDesc, PublicKey,
+    SelfSignedBlob, TcpUdpPep, Visa, VisaType,
 };
 
 verus! {
@@ -289,9 +294,6 @@ pub uninterp spec fn peering_authorizes(snapshot: PolicySnapshot, metadata: Visa
 
 // ---- What the opaque types hold ----
 
-/// The address the actor keeps beside its attributes.
-pub uninterp spec fn cached_addr(actor: Actor) -> Option<IpAddr>;
-
 /// The links of a route, in order.
 pub uninterp spec fn route_links(route: Route) -> Seq<LinkId>;
 
@@ -459,7 +461,7 @@ pub assume_specification[ <Actor as Clone>::clone ](actor: &Actor) -> (copy: Act
 pub assume_specification[ Attribute::get_source ](attr: &Attribute) -> (source: &str)
     ensures source@ == attr_source(*attr);
 
-// TRUSTED: returns the cached address. That it equals the address attribute is not assumed.
+// TRUSTED: returns the cached address.
 pub assume_specification[ Actor::get_zpr_addr ](actor: &Actor) -> (addr: Option<&IpAddr>)
     ensures
         addr is Some == cached_addr(*actor) is Some,
@@ -474,8 +476,12 @@ pub assume_specification[ Freshness::known ](freshness: &Freshness, actor: &IpAd
 pub assume_specification[ Freshness::claims_are_fresh ](freshness: &Freshness, actor: &IpAddr, source: &str) -> (fresh: bool)
     ensures exists|state: State| #[trigger] freshness_was(state) && fresh == claims_stand(state, *actor, source@);
 
-// TRUSTED: returns a field; no contract mentions it.
-pub assume_specification[ Policy::get_version ](policy: &Policy) -> Option<u64>;
+/// The version its author gave the policy, if any.
+pub uninterp spec fn policy_version(policy: Policy) -> Option<u64>;
+
+// TRUSTED: returns a field.
+pub assume_specification[ Policy::get_version ](policy: &Policy) -> (version: Option<u64>)
+    ensures version == policy_version(*policy);
 
 // TRUSTED: returns a field; no contract mentions it.
 pub assume_specification[ Policy::vinst ](policy: &Policy) -> u64;
@@ -762,6 +768,595 @@ pub proof fn lemma_listed_push(list: Seq<(String, u64)>, more: (String, u64), so
         assert(list.push(more)[i] == list[i]);
     }
     assert(list.push(more)[list.len() as int] == more);
+}
+
+// ---- Who may join, and at which address ----
+
+// TRUSTED: opaque; the proofs only tell a refusal from a success.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExOutcome(Outcome);
+
+// TRUSTED: opaque; the proofs only ask it whether an address is in one of its pools.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExNetMgr(NetMgr);
+
+// TRUSTED: mirrors the Rust definition, which the compiler checks variant by variant.
+#[verifier::external_type_specification]
+pub struct ExRole(Role);
+
+// TRUSTED: mirrors the Rust definition, which the compiler checks field by field.
+#[verifier::external_type_specification]
+pub struct ExSelfSignedBlob(SelfSignedBlob);
+
+// TRUSTED: mirrors the Rust definition, which the compiler checks variant by variant.
+#[verifier::external_type_specification]
+pub struct ExChallengeAlg(ChallengeAlg);
+
+// TRUSTED: opaque; the proofs read nothing from it.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExConnectionControl(ConnectionControl);
+
+// TRUSTED: mirrors the Rust definition, which the compiler checks field by field.
+#[verifier::external_type_specification]
+pub struct ExConnectRequest(ConnectRequest);
+
+// TRUSTED: opaque; the proofs only pass it on.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExClaim(Claim);
+
+// TRUSTED: opaque; the proofs only pass it on.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExPublicKey(PublicKey);
+
+/// The address is in ZPR's own network.
+pub uninterp spec fn in_zpr_network(addr: IpAddr) -> bool;
+
+/// The address is in one of the ranges the visa service hands out addresses from.
+pub uninterp spec fn in_a_pool(addr: IpAddr) -> bool;
+
+// TRUSTED: compares the address with a constant network; its unit tests are in common/src/addrs.rs.
+pub assume_specification[ zpr::addrs::is_zpr_addr ](addr: &IpAddr) -> (inside: bool)
+    ensures inside == in_zpr_network(*addr);
+
+// TRUSTED: compares the address with the constant ranges.
+pub assume_specification[ NetMgr::is_managed_address ](pool: &NetMgr, addr: &IpAddr) -> (inside: bool)
+    ensures inside == in_a_pool(*addr);
+
+/// `actor` may have the address it carries, `addr`, given who claims and who holds it.
+pub(crate) open spec fn may_have(actor: Actor, addr: IpAddr, claim: AddrClaim, vs_addr: IpAddr) -> bool {
+    let holder = match claim.holder {
+        Some(holder) => Some(*holder),
+        None => None,
+    };
+    may_take(actor, addr, claim.renewal_of, holder, vs_addr)
+}
+
+/// `actor` may have `addr`, which `holder` has now, if its session at `renewal_of` was proven.
+pub open spec fn may_take(
+    actor: Actor, addr: IpAddr, renewal_of: Option<IpAddr>, holder: Option<Actor>, vs_addr: IpAddr,
+) -> bool {
+    let cn = actor_cn(attrs(actor));
+    let is_vs = cn == Some(VS_CN@);
+    // The caller proved the session of the actor at this address.
+    ||| renewal_of == Some(addr)
+    ||| match holder {
+        // A live actor holds it: only a node with the same CN, or the visa service itself, may come back to it.
+        Some(holder) => {
+            let holder_cn = actor_cn(attrs(holder));
+            ||| is_node_actor(attrs(holder)) && is_node_actor(attrs(actor)) && cn is Some && holder_cn == cn
+            ||| addr == vs_addr && is_vs && holder_cn == cn
+        },
+        // Nobody holds it: it must be a ZPR address outside the pools, and only the visa service may have its own.
+        None => in_zpr_network(addr) && !in_a_pool(addr) && (addr == vs_addr ==> is_vs),
+    }
+}
+
+/// Whole seconds from the UNIX epoch to the time; 0 for a time before it.
+pub uninterp spec fn epoch_secs(time: int) -> u64;
+
+/// The bootstrap key that policy binds to the blob's CN signed the blob's timestamp, CN and challenge.
+pub uninterp spec fn bootstrap_signed(policy: Policy, blob: SelfSignedBlob) -> bool;
+
+/// The blob proves its CN at `now`: that CN's key in policy signed it, at most [MAX_CLOCK_SKEW_SECS] before or after.
+pub open spec fn device_proven(policy: Policy, blob: SelfSignedBlob, now: int) -> bool {
+    &&& bootstrap_signed(policy, blob)
+    &&& -MAX_CLOCK_SKEW_SECS <= epoch_secs(now) - blob.timestamp <= MAX_CLOCK_SKEW_SECS
+}
+
+/// The visa service's own statement that the CN is `cn`.
+pub open spec fn is_cn_claim(attr: Attribute, cn: Seq<char>) -> bool {
+    attr_key(attr) == key::CN@ && is_only_value(attr, cn) && attr_source(attr) == "zpr"@
+}
+
+/// The peer claimed the CN.
+pub open spec fn claims_cn(claims: Seq<Attribute>, cn: Seq<char>) -> bool {
+    exists|claim: Attribute| #[trigger] claims.contains(claim) && attr_key(claim) == key::CN@ && is_only_value(claim, cn)
+}
+
+// ---- Who may join, as whom, and at which address ----
+
+// TRUSTED: mirrors the Rust definition, which the compiler checks variant by variant.
+#[verifier::external_type_specification]
+pub struct ExAuthBlob(AuthBlob);
+
+// TRUSTED: mirrors the Rust definition, which the compiler checks field by field.
+#[verifier::external_type_specification]
+pub struct ExAuthCodeBlob(AuthCodeBlob);
+
+// TRUSTED: mirrors the Rust definition, which the compiler checks field by field.
+#[verifier::external_type_specification]
+pub struct ExOidcBlob(OidcBlob);
+
+/// The actor store had `holder` at the address, or nobody.
+pub uninterp spec fn held_by(addr: IpAddr, holder: Option<Actor>) -> bool;
+
+/// The pool for the role handed out the address.
+pub uninterp spec fn drawn_for(role: Role, addr: IpAddr) -> bool;
+
+/// The CN was not on the denylist of revoked bootstrap keys.
+pub uninterp spec fn not_denylisted(cn: Seq<char>) -> bool;
+
+/// `service` is the identity provider that policy declares for the blob's issuer, and it vouches for the blob: its token
+/// is signed by the provider's keys, unexpired, meant for this client, and carries the blob's nonce.
+pub uninterp spec fn login_proven(snapshot: PolicySnapshot, blob: OidcBlob, service: Seq<char>) -> bool;
+
+/// The provider that proved the login says this in the blob's token: a claim that policy maps to an attribute, the user
+/// authority that names the provider, or an anchor of the session (`sub`, `auth_time`, `iat`).
+pub uninterp spec fn login_claims(snapshot: PolicySnapshot, blob: OidcBlob, claim: Attribute) -> bool;
+
+/// The policy declares `source` as a service whose claims arrive with a login.
+pub uninterp spec fn login_service(snapshot: PolicySnapshot, source: Seq<char>) -> bool;
+
+/// The policy declares `source` as a service that is asked for attributes.
+pub uninterp spec fn queried_service(snapshot: PolicySnapshot, source: Seq<char>) -> bool;
+
+/// Every service of the policy that is asked for attributes answered for an actor with these anchors, and `vended` is all
+/// they returned, with the user authority derived from it. For the visa service's own actor none is asked, and `vended` is
+/// empty.
+pub uninterp spec fn vended_for(snapshot: PolicySnapshot, anchors: Seq<Attribute>, vended: Seq<Attribute>) -> bool;
+
+/// `place`: the actor gets `addr`, given who holds the address it carries.
+pub(crate) open spec fn rightly_placed(actor: Actor, addr: IpAddr, drawn: Option<IpAddr>, holder: Option<Actor>) -> bool {
+    match cached_addr(actor) {
+        // It carries an address: it gets that one, if it may have it from the actor the store has there.
+        Some(carried) => {
+            &&& addr == carried && drawn is None && held_by(carried, holder)
+            &&& exists|vs_addr: IpAddr| #[trigger] own_address(vs_addr) && may_take(actor, addr, None, holder, vs_addr)
+        },
+        // It carries none: it gets one from the pool for its role, reported so that a failed join returns it.
+        None => holder is None && drawn == Some(addr)
+            && drawn_for(if is_node_actor(attrs(actor)) { Role::Node } else { Role::Adapter }, addr),
+    }
+}
+
+/// A service that is asked for attributes may return the claim: never a CN or a device authority, which only a login proves,
+/// and a user authority only as its own.
+pub open spec fn may_vend(snapshot: PolicySnapshot, claim: Attribute) -> bool {
+    &&& attr_key(claim) != key::CN@ && attr_key(claim) != key::DEVICE_AUTHORITY@
+    &&& attr_key(claim) == key::USER_AUTHORITY@ ==> queried_service(snapshot, attr_source(claim))
+}
+
+/// The claim is an anchor: the visa service's own, or that of a login.
+pub open spec fn is_anchor_claim(snapshot: PolicySnapshot, claim: Attribute) -> bool {
+    attr_source(claim) == "zpr"@ || login_service(snapshot, attr_source(claim))
+}
+
+/// The claims prove that the actor is the visa service.
+pub open spec fn claims_vs(claims: Seq<Attribute>) -> bool {
+    exists|c: Attribute| #[trigger] claims.contains(c) && attr_key(c) == key::CN@ && has_text(attr_values(c), VS_CN@)
+}
+
+/// The claims include one of this key.
+pub open spec fn claims_key(claims: Seq<Attribute>, key: Seq<char>) -> bool {
+    exists|c: Attribute| #[trigger] claims.contains(c) && attr_key(c) == key
+}
+
+/// The trusted services grant exactly one address: there is a grant, and every value of every grant has this text.
+pub open spec fn grants_only(claims: Seq<Attribute>, text: Seq<char>) -> bool {
+    &&& exists|c: Attribute| #[trigger] claims.contains(c) && attr_key(c) == key::DEVICE_ZPR_ADDR@ && attr_values(c).len() > 0
+    &&& forall|c: Attribute, i: int| claims.contains(c) && attr_key(c) == key::DEVICE_ZPR_ADDR@
+        && 0 <= i < attr_values(c).len() ==> (#[trigger] attr_values(c)[i])@ == text
+}
+
+/// The claim grants an address, by at least one value.
+pub open spec fn has_grant(claim: Attribute) -> bool {
+    attr_key(claim) == key::DEVICE_ZPR_ADDR@ && attr_values(claim).len() > 0
+}
+
+/// Every address the claim grants, if any, has this text; with no text it grants none.
+pub open spec fn grants_at_most(claim: Attribute, text: Option<Seq<char>>) -> bool {
+    attr_key(claim) == key::DEVICE_ZPR_ADDR@ ==> forall|i: int| 0 <= i < attr_values(claim).len() ==>
+        text == Some((#[trigger] attr_values(claim)[i])@)
+}
+
+/// The text, if there is one.
+pub open spec fn text_of(text: Option<&str>) -> Option<Seq<char>> {
+    match text { Some(text) => Some(text@), None => None }
+}
+
+/// `actor` is `approved` with the address the trusted services grant, if they grant one.
+pub open spec fn has_granted_address(actor: Actor, approved: Actor, claims: Seq<Attribute>) -> bool {
+    if !claims_key(claims, key::DEVICE_ZPR_ADDR@) {
+        attrs(actor) == attrs(approved)
+    } else {
+        exists|text: Seq<char>| #[trigger] grants_only(claims, text) && address_in(text) is Some
+            && cached_addr(actor) == address_in(text) && {
+            // The grant must agree with an address the actor has already.
+            ||| cached_addr(approved) == address_in(text) && attrs(actor) == attrs(approved)
+            ||| cached_addr(approved) is None && attrs(actor).remove(key::ZPR_ADDR@) == attrs(approved)
+                && attrs(actor).contains_key(key::ZPR_ADDR@) && is_only_value(attrs(actor)[key::ZPR_ADDR@], text)
+        }
+    }
+}
+
+/// The blob is what a node presented: this signature of this CN, challenge and timestamp.
+pub open spec fn is_blob_of(blob: SelfSignedBlob, cn: Seq<char>, challenge: Seq<u8>, timestamp: u64, signature: Seq<u8>) -> bool {
+    &&& blob.cn@ == cn && blob.challenge@ == challenge
+    &&& blob.timestamp == timestamp && blob.signature@ == signature
+}
+
+/// The visa service's own statement of the policy's version, or of 0 for a policy without one.
+pub open spec fn is_version_claim(claim: Attribute, policy: Policy) -> bool {
+    &&& attr_key(claim) == key::CONFIG_ID@ && attr_source(claim) == "zpr"@
+    &&& attr_values(claim).len() == 1
+    &&& is_number_text(match policy_version(policy) { Some(version) => version, None => 0 }, attr_values(claim)[0]@)
+}
+
+/// Policy approved the actor as `approved`, and then it got its granted address, for claims that are exactly: the anchors
+/// among `authenticated` and `config`, what every trusted service `vended` for them (none is asked about
+/// the visa service itself), and `own`, the visa service's address.
+pub open spec fn admitted_with(
+    actor: Actor, snapshot: PolicySnapshot, authenticated: Seq<Attribute>, asserted: Seq<Attribute>,
+    approved: Actor, config: Attribute, vended: Seq<Attribute>, own: Seq<Attribute>, now: int,
+) -> bool {
+    let anchors = authenticated.push(config).filter(|c: Attribute| is_anchor_claim(snapshot, c));
+    let known = anchors + vended;
+    let claims = known + own;
+    // The policy's version is among them, and every trusted service that had to be asked answered.
+    &&& is_version_claim(config, snapshot_policy(snapshot))
+    &&& vended_for(snapshot, anchors, vended)
+    &&& forall|c: Attribute| #[trigger] vended.contains(c) ==> may_vend(snapshot, c)
+    // The visa service, and only it, is given its own address.
+    &&& if claims_vs(known) && !claims_key(known, key::ZPR_ADDR@) {
+        own.len() == 1 && attr_key(own[0]) == key::ZPR_ADDR@
+            && (address_in(first_text(own[0])) matches Some(addr) && own_address(addr))
+    } else {
+        own.len() == 0
+    }
+    // Policy approved exactly these claims, under the same snapshot. Of what the peer asserted it saw only addresses.
+    &&& clock_read(now)
+    &&& rightly_approved(approved, snapshot_policy(snapshot), claims,
+        addresses_among(asserted), now)
+    // Nothing was added since but a granted address, and its authorities as identity attributes.
+    &&& has_granted_address(actor, approved, claims)
+    &&& address_agrees(actor)
+    &&& identity_keys(approved).is_prefix_of(identity_keys(actor))
+    &&& forall|k: Seq<char>| k == key::DEVICE_AUTHORITY@ || k == key::USER_AUTHORITY@ ==>
+        (attrs(actor).contains_key(k) ==> #[trigger] identity_keys(actor).contains(k))
+}
+
+/// `approve_endpoint`: policy admits the actor, given what was `authenticated` and what the peer only `asserted`.
+pub open spec fn rightly_admitted(
+    actor: Actor, snapshot: PolicySnapshot, authenticated: Seq<Attribute>, asserted: Seq<Attribute>,
+) -> bool {
+    exists|approved: Actor, config: Attribute, vended: Seq<Attribute>, own: Seq<Attribute>, now: int|
+        #[trigger] admitted_with(actor, snapshot, authenticated, asserted, approved, config, vended, own, now)
+}
+
+/// The self-signed blob proves its CN, by a bootstrap key that isn't revoked.
+pub open spec fn blob_proves_device(snapshot: PolicySnapshot, blob: SelfSignedBlob) -> bool {
+    &&& not_denylisted(blob.cn@)
+    &&& exists|now: int| #[trigger] clock_read(now) && device_proven(snapshot_policy(snapshot), blob, now)
+}
+
+/// The blob proves whom it names. An authorization-code blob never does.
+pub open spec fn blob_proven(snapshot: PolicySnapshot, blob: AuthBlob) -> bool {
+    match blob {
+        AuthBlob::SS(blob) => blob_proves_device(snapshot, blob),
+        AuthBlob::Oidc(blob) => exists|service: Seq<char>| login_proven(snapshot, blob, service),
+        AuthBlob::AC(_) => false,
+    }
+}
+
+/// `approve_adapter_or_node` and `authenticate_node`: the actor is who the blobs prove, and nobody else.
+pub open spec fn rightly_identified(actor: Actor, snapshot: PolicySnapshot, blobs: Seq<AuthBlob>) -> bool {
+    let held = attrs(actor);
+    // At least one blob, every one proven, and at most one for the device and one for the user.
+    &&& blobs.len() > 0
+    &&& forall|i: int| 0 <= i < blobs.len() ==> blob_proven(snapshot, #[trigger] blobs[i])
+    &&& forall|i: int, j: int| 0 <= i < j < blobs.len() ==>
+        ((#[trigger] blobs[i]) is SS != (#[trigger] blobs[j]) is SS)
+    // It has a CN exactly if a self-signed blob proves it, and then that one.
+    &&& held.contains_key(key::CN@) == exists|i: int| 0 <= i < blobs.len() && (#[trigger] blobs[i]) is SS
+    &&& forall|i: int| 0 <= i < blobs.len() ==>
+        ((#[trigger] blobs[i]) matches AuthBlob::SS(blob) ==> is_only_value(held[key::CN@], blob.cn@))
+    // It has the device authority exactly if it has a CN.
+    &&& held.contains_key(key::DEVICE_AUTHORITY@) == held.contains_key(key::CN@)
+    // It has a user authority only from the provider that proved a login, or from a service that was asked.
+    &&& held.contains_key(key::USER_AUTHORITY@) ==> {
+        let source = attr_source(held[key::USER_AUTHORITY@]);
+        ||| queried_service(snapshot, source)
+        ||| exists|i: int| 0 <= i < blobs.len()
+            && ((#[trigger] blobs[i]) matches AuthBlob::Oidc(blob) && login_proven(snapshot, blob, source))
+    }
+}
+
+/// The visa service's own statement of where the peer docks, or of its substrate address or public key.
+pub open spec fn is_connection_claim(claim: Attribute) -> bool {
+    attr_source(claim) == "zpr"@ && (attr_key(claim) == key::CONNECT_VIA@ || attr_key(claim) == key::SUBSTRATE_ADDR@
+        || attr_key(claim) == key::A2A_DH_PUBKEY@)
+}
+
+/// The visa service's own statement that it authenticated the device.
+pub open spec fn is_device_authority(claim: Attribute) -> bool {
+    attr_source(claim) == "zpr"@ && attr_key(claim) == key::DEVICE_AUTHORITY@
+}
+
+/// The login gives the claim: never a CN or a device authority, and a user authority only that of its own provider.
+pub open spec fn login_claim(snapshot: PolicySnapshot, blob: OidcBlob, claim: Attribute) -> bool {
+    &&& login_claims(snapshot, blob, claim)
+    &&& attr_key(claim) != key::CN@ && attr_key(claim) != key::DEVICE_AUTHORITY@
+    &&& attr_key(claim) == key::USER_AUTHORITY@ ==> login_proven(snapshot, blob, attr_source(claim))
+}
+
+/// The claim was authenticated by one of the blobs, or is what the visa service itself saw of the connection.
+pub open spec fn claim_authenticated(snapshot: PolicySnapshot, blobs: Seq<AuthBlob>, claim: Attribute) -> bool {
+    ||| is_connection_claim(claim)
+    // The CN and the device authority that a blob proved.
+    ||| exists|i: int| 0 <= i < blobs.len() && ((#[trigger] blobs[i]) matches AuthBlob::SS(blob)
+        && (is_device_authority(claim) || is_cn_claim(claim, blob.cn@)))
+    // A login's: what its provider's token says, by the mapping in policy.
+    ||| exists|i: int| 0 <= i < blobs.len()
+        && ((#[trigger] blobs[i]) matches AuthBlob::Oidc(blob) && login_claim(snapshot, blob, claim))
+}
+
+/// `actor` is `admitted` with an identity token of the visa service, which now identifies it first.
+pub(crate) open spec fn is_stamped(actor: Actor, admitted: Actor) -> bool {
+    &&& attrs(actor).remove(ATTR_KEY_VS_IDENT@) == attrs(admitted).remove(ATTR_KEY_VS_IDENT@)
+    &&& attrs(actor).contains_key(ATTR_KEY_VS_IDENT@)
+    &&& identity_keys(actor) == seq![ATTR_KEY_VS_IDENT@] + identity_keys(admitted)
+    &&& cached_addr(actor) == cached_addr(admitted)
+}
+
+/// `approve_adapter_or_node` and `authenticate_node`: the actor may join. The blobs prove who it is, and one policy
+/// that was in force admits it on nothing but what they prove and what the trusted services add.
+pub(crate) open spec fn may_join(actor: Actor, blobs: Seq<AuthBlob>, asserted: Seq<Attribute>) -> bool {
+    exists|snapshot: PolicySnapshot, admitted: Actor, authenticated: Seq<Attribute>| {
+        &&& in_force(snapshot_policy(snapshot))
+        &&& #[trigger] rightly_identified(actor, snapshot, blobs)
+        &&& forall|i: int| 0 <= i < authenticated.len() ==>
+            claim_authenticated(snapshot, blobs, #[trigger] authenticated[i])
+        &&& #[trigger] rightly_admitted(admitted, snapshot, authenticated, asserted)
+        &&& is_stamped(actor, admitted)
+    }
+}
+
+/// `approve_adapter_or_node` only: whoever has the visa service's CN has its address.
+pub open spec fn vs_at_own_address(actor: Actor) -> bool {
+    actor_cn(attrs(actor)) == Some(VS_CN@) ==> (cached_addr(actor) matches Some(addr) && own_address(addr))
+}
+
+// ---- Lemmas about joining ----
+
+/// An approved actor without a cached address has no address attribute: a claimed one is committed only if it is an address.
+pub proof fn lemma_no_address(actor: Actor, policy: Policy, claims: Seq<Attribute>, asked: Seq<Attribute>, now: int)
+    requires rightly_approved(actor, policy, claims, asked, now), address_agrees(actor), cached_addr(actor) is None,
+    ensures !attrs(actor).contains_key(key::ZPR_ADDR@),
+{
+    lemma_distinct_keys();
+    if attrs(actor).contains_key(key::ZPR_ADDR@) {
+        let matched = joins_matched(policy_joins(policy), (claims + asked).to_set(), vouched_sources(policy), now);
+        let used = if some_pins_address(matched) { claims + asked } else { claims };
+        assert(attrs(actor)[key::ZPR_ADDR@] == committed(used)[key::ZPR_ADDR@]);
+        lemma_committed_from(used, key::ZPR_ADDR@);
+    }
+}
+
+/// Every one of the claims was authenticated by one of the blobs, or is the visa service's own.
+pub open spec fn all_authenticated(snapshot: PolicySnapshot, blobs: Seq<AuthBlob>, claims: Seq<Attribute>) -> bool {
+    forall|i: int| 0 <= i < claims.len() ==> claim_authenticated(snapshot, blobs, #[trigger] claims[i])
+}
+
+/// If the blob is a device's, its CN and a device authority are among the claims.
+pub open spec fn has_device_claims(blob: AuthBlob, claims: Seq<Attribute>) -> bool {
+    blob matches AuthBlob::SS(blob) ==> {
+        &&& exists|i: int| 0 <= i < claims.len() && is_cn_claim(#[trigger] claims[i], blob.cn@)
+        &&& exists|i: int| 0 <= i < claims.len() && is_device_authority(#[trigger] claims[i])
+    }
+}
+
+/// More claims take none away.
+pub proof fn lemma_device_claims_kept(blob: AuthBlob, before: Seq<Attribute>, after: Seq<Attribute>)
+    requires has_device_claims(blob, before), before.is_prefix_of(after),
+    ensures has_device_claims(blob, after),
+{
+    if let AuthBlob::SS(ss) = blob {
+        let i = choose|i: int| 0 <= i < before.len() && is_cn_claim(#[trigger] before[i], ss.cn@);
+        let j = choose|j: int| 0 <= j < before.len() && is_device_authority(#[trigger] before[j]);
+        assert(after[i] == before[i] && after[j] == before[j]);
+    }
+}
+
+/// What a device's blob proves can be added to the claims.
+pub proof fn lemma_device_claims(
+    snapshot: PolicySnapshot, blobs: Seq<AuthBlob>, i: int, blob: SelfSignedBlob, before: Seq<Attribute>, proven: Seq<Attribute>,
+)
+    requires
+        0 <= i < blobs.len(), blobs[i] == AuthBlob::SS(blob), all_authenticated(snapshot, blobs, before),
+        proven.len() == 2, is_device_authority(proven[0]), is_cn_claim(proven[1], blob.cn@),
+    ensures all_authenticated(snapshot, blobs, before + proven), has_device_claims(blobs[i], before + proven),
+{
+    let all = before + proven;
+    assert(all[before.len() as int] == proven[0] && all[before.len() as int + 1] == proven[1]);
+    assert forall|j: int| 0 <= j < all.len() implies claim_authenticated(snapshot, blobs, #[trigger] all[j]) by {
+        if j < before.len() { assert(all[j] == before[j]); }
+    }
+}
+
+/// What a login proves can be added to the claims.
+pub proof fn lemma_user_claims(
+    snapshot: PolicySnapshot, blobs: Seq<AuthBlob>, i: int, blob: OidcBlob, before: Seq<Attribute>, proven: Seq<Attribute>,
+)
+    requires
+        0 <= i < blobs.len(), blobs[i] == AuthBlob::Oidc(blob), all_authenticated(snapshot, blobs, before),
+        forall|j: int| 0 <= j < proven.len() ==> login_claim(snapshot, blob, #[trigger] proven[j]),
+    ensures all_authenticated(snapshot, blobs, before + proven),
+{
+    let all = before + proven;
+    assert forall|j: int| 0 <= j < all.len() implies claim_authenticated(snapshot, blobs, #[trigger] all[j]) by {
+        if j < before.len() { assert(all[j] == before[j]); } else { assert(all[j] == proven[j - before.len()]); }
+    }
+}
+
+/// The key of a proven identity attribute is no other key that joining uses.
+proof fn lemma_identity_keys_differ(k: Seq<char>)
+    requires k == key::CN@ || k == key::DEVICE_AUTHORITY@ || k == key::USER_AUTHORITY@,
+    ensures
+        k != key::ZPR_ADDR@, k != key::ROLE@, k != key::SERVICES@, k != key::VINST@, k != key::ACTOR_HASH@,
+        k != key::CONFIG_ID@, k != key::CONNECT_VIA@, k != key::SUBSTRATE_ADDR@, k != key::A2A_DH_PUBKEY@,
+        k != ATTR_KEY_VS_IDENT@,
+        key::CN@ != key::DEVICE_AUTHORITY@, key::CN@ != key::USER_AUTHORITY@, key::DEVICE_AUTHORITY@ != key::USER_AUTHORITY@,
+{
+    reveal_strlit("device.zpr.adapter.cn");
+    reveal_strlit("device.zpr.authority");
+    reveal_strlit("user.zpr.authority");
+    reveal_strlit("zpr.addr");
+    reveal_strlit("zpr.role");
+    reveal_strlit("zpr.services");
+    reveal_strlit("zpr.vinst");
+    reveal_strlit("zpr.actor_hash");
+    reveal_strlit("zpr.config_id");
+    reveal_strlit("zpr.connect_via");
+    reveal_strlit("zpr.substrate_addr");
+    reveal_strlit("zpr.a2a_dh_pubkey");
+    reveal_strlit("zpr.vs.bootstrap.ident");
+    assert(key::CN@[0] == 'd' && key::DEVICE_AUTHORITY@[0] == 'd' && key::USER_AUTHORITY@[0] == 'u');
+    assert(key::ZPR_ADDR@[0] == 'z' && key::ROLE@[0] == 'z' && key::SERVICES@[0] == 'z' && key::VINST@[0] == 'z');
+    assert(key::ACTOR_HASH@[0] == 'z' && key::CONFIG_ID@[0] == 'z' && key::CONNECT_VIA@[0] == 'z');
+    assert(key::SUBSTRATE_ADDR@[0] == 'z' && key::A2A_DH_PUBKEY@[0] == 'z' && ATTR_KEY_VS_IDENT@[0] == 'z');
+    assert(key::CN@.len() == 21 && key::DEVICE_AUTHORITY@.len() == 20);
+}
+
+/// The admitted actor holds an identity attribute exactly if the claims have one, and it is authenticated or vended.
+proof fn lemma_admitted_holds(
+    actor: Actor, snapshot: PolicySnapshot, authenticated: Seq<Attribute>, asserted: Seq<Attribute>, k: Seq<char>,
+)
+    requires
+        rightly_admitted(actor, snapshot, authenticated, asserted),
+        k == key::CN@ || k == key::DEVICE_AUTHORITY@ || k == key::USER_AUTHORITY@,
+    ensures
+        attrs(actor).contains_key(k) ==> attr_key(attrs(actor)[k]) == k
+            && (authenticated.contains(attrs(actor)[k]) || may_vend(snapshot, attrs(actor)[k])),
+        forall|i: int| 0 <= i < authenticated.len() && attr_key(#[trigger] authenticated[i]) == k
+            && attr_source(authenticated[i]) == "zpr"@ ==> attrs(actor).contains_key(k),
+{
+    lemma_identity_keys_differ(k);
+    lemma_distinct_keys();
+    let (approved, config, vended, own, now) = choose|approved: Actor, config: Attribute, vended: Seq<Attribute>, own: Seq<Attribute>, now: int|
+        #[trigger] admitted_with(actor, snapshot, authenticated, asserted, approved, config, vended, own, now);
+    let is_one = |c: Attribute| is_anchor_claim(snapshot, c);
+    let given = authenticated.push(config);
+    let anchors = given.filter(is_one);
+    let claims = anchors + vended + own;
+    let asked = addresses_among(asserted);
+    let matched = joins_matched(policy_joins(snapshot_policy(snapshot)), (claims + asked).to_set(), vouched_sources(snapshot_policy(snapshot)), now);
+    let used = if some_pins_address(matched) { claims + asked } else { claims };
+    // A granted address is the only attribute added after the approval.
+    assert(attrs(actor).contains_key(k) == attrs(approved).contains_key(k));
+    assert(attrs(approved).contains_key(k) ==> attrs(actor)[k] == attrs(approved)[k]) by {
+        assert(attrs(approved).contains_key(k) ==> attrs(actor).remove(key::ZPR_ADDR@)[k] == attrs(actor)[k]);
+    }
+    assert(attrs(approved).contains_key(k) == committed(used).contains_key(k));
+    if attrs(actor).contains_key(k) {
+        let held = attrs(actor)[k];
+        assert(held == committed(used)[k]);
+        lemma_committed_from(used, k);
+        let i = choose|i: int| 0 <= i < used.len() && used[i] == held;
+        if i < anchors.len() {
+            assert(anchors[i] == held);
+            assert(anchors.contains(held));
+            given.lemma_filter_contains_rev(is_one, held);
+            let j = choose|j: int| 0 <= j < given.len() && given[j] == held;
+            assert(j < authenticated.len() ==> authenticated[j] == held);
+        } else if i < anchors.len() + vended.len() {
+            assert(vended[i - anchors.len()] == held);
+            assert(vended.contains(held));
+        } else if i < claims.len() {
+            assert(own[i - anchors.len() - vended.len()] == held);
+        } else {
+            let of_address = |a: Attribute| attr_key(a) == key::ZPR_ADDR@;
+            assert(asked[i - claims.len()] == held);
+            asserted.lemma_filter_pred(of_address, i - claims.len());
+        }
+    }
+    assert forall|i: int| 0 <= i < authenticated.len() && attr_key(#[trigger] authenticated[i]) == k
+        && attr_source(authenticated[i]) == "zpr"@ implies attrs(actor).contains_key(k) by {
+        let claim = authenticated[i];
+        assert(given[i] == claim);
+        given.lemma_filter_contains(is_one, i);
+        let j = choose|j: int| 0 <= j < anchors.len() && anchors[j] == claim;
+        assert(used[j] == claim);
+        lemma_committed_has(used, claim);
+    }
+}
+
+/// An actor that policy admits on what the blobs prove is the one they prove.
+pub(crate) proof fn lemma_identified(
+    actor: Actor, admitted: Actor, snapshot: PolicySnapshot, blobs: Seq<AuthBlob>, authenticated: Seq<Attribute>, asserted: Seq<Attribute>,
+)
+    requires
+        blobs.len() > 0,
+        forall|i: int| 0 <= i < blobs.len() ==> blob_proven(snapshot, #[trigger] blobs[i]),
+        forall|i: int, j: int| 0 <= i < j < blobs.len() ==> ((#[trigger] blobs[i]) is SS != (#[trigger] blobs[j]) is SS),
+        all_authenticated(snapshot, blobs, authenticated),
+        forall|i: int| 0 <= i < blobs.len() ==> has_device_claims(#[trigger] blobs[i], authenticated),
+        rightly_admitted(admitted, snapshot, authenticated, asserted),
+        is_stamped(actor, admitted),
+    ensures rightly_identified(actor, snapshot, blobs),
+{
+    lemma_identity_keys_differ(key::CN@);
+    lemma_identity_keys_differ(key::DEVICE_AUTHORITY@);
+    lemma_identity_keys_differ(key::USER_AUTHORITY@);
+    let held = attrs(actor);
+    lemma_admitted_holds(admitted, snapshot, authenticated, asserted, key::CN@);
+    lemma_admitted_holds(admitted, snapshot, authenticated, asserted, key::DEVICE_AUTHORITY@);
+    lemma_admitted_holds(admitted, snapshot, authenticated, asserted, key::USER_AUTHORITY@);
+    // The token changes none of these.
+    assert forall|k: Seq<char>| k != ATTR_KEY_VS_IDENT@ implies #[trigger] held.contains_key(k) == attrs(admitted).contains_key(k)
+        && (held.contains_key(k) ==> held[k] == attrs(admitted)[k]) by {
+        assert(held.remove(ATTR_KEY_VS_IDENT@).contains_key(k) == held.contains_key(k));
+        assert(attrs(admitted).remove(ATTR_KEY_VS_IDENT@).contains_key(k) == attrs(admitted).contains_key(k));
+        if held.contains_key(k) {
+            assert(held.remove(ATTR_KEY_VS_IDENT@)[k] == held[k]);
+            assert(attrs(admitted).remove(ATTR_KEY_VS_IDENT@)[k] == attrs(admitted)[k]);
+        }
+    }
+    assert forall|i: int| 0 <= i < blobs.len() && (#[trigger] blobs[i]) is SS implies
+        held.contains_key(key::CN@) && held.contains_key(key::DEVICE_AUTHORITY@)
+        && (blobs[i] matches AuthBlob::SS(blob) ==> is_only_value(held[key::CN@], blob.cn@)) by {
+        assert(has_device_claims(blobs[i], authenticated));
+        assert(attrs(admitted).contains_key(key::CN@) && attrs(admitted).contains_key(key::DEVICE_AUTHORITY@));
+        assert(held.contains_key(key::CN@) && held.contains_key(key::DEVICE_AUTHORITY@));
+        let j = choose|j: int| 0 <= j < authenticated.len() && authenticated[j] == held[key::CN@];
+        assert(claim_authenticated(snapshot, blobs, authenticated[j]));
+    }
+    if held.contains_key(key::CN@) {
+        let j = choose|j: int| 0 <= j < authenticated.len() && authenticated[j] == held[key::CN@];
+        assert(claim_authenticated(snapshot, blobs, authenticated[j]));
+    }
+    if held.contains_key(key::DEVICE_AUTHORITY@) {
+        let j = choose|j: int| 0 <= j < authenticated.len() && authenticated[j] == held[key::DEVICE_AUTHORITY@];
+        assert(claim_authenticated(snapshot, blobs, authenticated[j]));
+    }
+    if held.contains_key(key::USER_AUTHORITY@) && authenticated.contains(held[key::USER_AUTHORITY@]) {
+        let j = choose|j: int| 0 <= j < authenticated.len() && authenticated[j] == held[key::USER_AUTHORITY@];
+        assert(claim_authenticated(snapshot, blobs, authenticated[j]));
+    }
 }
 
 } // verus!

@@ -23,8 +23,10 @@ pub mod key {
     pub const ZPR_ADDR: &'static str = "zpr.addr";
     }
 
+    vstd::prelude::verus! {
     /// Dock ZPR address
-    pub const CONNECT_VIA: &str = "zpr.connect_via";
+    pub const CONNECT_VIA: &'static str = "zpr.connect_via";
+    }
 
     vstd::prelude::verus! {
     /// List of services provided.
@@ -66,18 +68,22 @@ pub mod key {
     pub const CONFIG_ID: &'static str = "zpr.config_id";
     }
 
+    vstd::prelude::verus! {
     /// A trusted-service grant of the connecting device's requested ZPR address
     /// (zipline#99). `zpr.addr` remains the actor's committed address and the
     /// peer's request; this attribute is the grant, honored only when it arrives
     /// authenticated (TS-vouched) and only after it passes the same checks as a
     /// static address (zipline#98).
-    pub const DEVICE_ZPR_ADDR: &str = "device.zpr_addr";
+    pub const DEVICE_ZPR_ADDR: &'static str = "device.zpr_addr";
+    }
 
     /// AAA network in CIDR notation
     pub const AAA_NET: &str = "device.zpr.node.aaa_net";
 
+    vstd::prelude::verus! {
     /// Substrate address is a SocketAddr.to_string()
-    pub const SUBSTRATE_ADDR: &str = "zpr.substrate_addr";
+    pub const SUBSTRATE_ADDR: &'static str = "zpr.substrate_addr";
+    }
 
     vstd::prelude::verus! {
     /// One of the ROLE_ constants.
@@ -92,8 +98,10 @@ pub mod key {
     /// Link cost
     pub const LINK_COST: &str = "link.zpr.cost";
 
+    vstd::prelude::verus! {
     /// A2A DH Public Key
-    pub const A2A_DH_PUBKEY: &str = "zpr.a2a_dh_pubkey";
+    pub const A2A_DH_PUBKEY: &'static str = "zpr.a2a_dh_pubkey";
+    }
 
     /// Keys that policy stamps onto an actor rather than taking from a claim. Re-running
     /// policy over an actor (reauthorize, or recomputing [SERVICES] after an attribute
@@ -289,7 +297,7 @@ verus! {
 /// An attribute the visa service itself puts on an actor: one value, from [SOURCE_ZPR], that does not expire.
 // TRUSTED: builds the attribute from its two arguments; test_stamp in this file checks each field.
 #[verifier::external_body]
-pub(crate) fn stamp(key: &str, value: &str) -> (attr: Attribute)
+pub fn stamp(key: &str, value: &str) -> (attr: Attribute)
     ensures
         attr_key(attr) == key@,
         attr_values(attr).len() == 1,
