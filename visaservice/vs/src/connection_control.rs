@@ -2402,9 +2402,10 @@ fn is_login_service(psnap: &PolicySnapshot, source: &str) -> (declared: bool)
 /// starts: a join policy can be satisfied by a missing key. The
 /// connection is refused rather than authorized against a partial claim
 /// set, so a trusted-service outage blocks new connections.
-// TRUSTED: asks every service, and fails if one does; the tests of `enrich` check both. No service returns a CN or an
-// authority of its own accord: a policy that maps to one is refused (test_reserved_attributes_are_refused), and `enrich`
-// derives a user authority only in the name of the service it asked (the `derive_tests`).
+// TRUSTED: asks every service, or none for the visa service's own actor, and fails if one does; the tests of `enrich`
+// check this. No service returns a CN or an authority of its own accord: a policy that maps to one is refused
+// (test_reserved_attributes_are_refused), and `enrich` derives a user authority only in the name of the service it asked
+// (the `derive_tests`).
 #[verifier::external_body]
 async fn enrich_endpoint(
     psnap: &PolicySnapshot,
@@ -12504,7 +12505,7 @@ pub(crate) mod join_spots {
     )
         requires admitted_with(actor, snapshot, authenticated, asserted, approved, config, vended, own, now),
         ensures
-            // The policy's version is one of the claims, and every service answered for them.
+            // The policy's version is one of the claims, and every service that had to be asked answered for them.
             attr_key(config) == "zpr.config_id"@ && attr_source(config) == "zpr"@ && attr_values(config).len() == 1
                 && is_number_text(match policy_version(snapshot_policy(snapshot)) { Some(version) => version, None => 0 },
                     attr_values(config)[0]@),

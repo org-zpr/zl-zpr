@@ -916,7 +916,8 @@ pub uninterp spec fn login_service(snapshot: PolicySnapshot, source: Seq<char>) 
 pub uninterp spec fn queried_service(snapshot: PolicySnapshot, source: Seq<char>) -> bool;
 
 /// Every service of the policy that is asked for attributes answered for an actor with these anchors, and `vended` is all
-/// they returned, with the user authority derived from it.
+/// they returned, with the user authority derived from it. For the visa service's own actor none is asked, and `vended` is
+/// empty.
 pub uninterp spec fn vended_for(snapshot: PolicySnapshot, anchors: Seq<Attribute>, vended: Seq<Attribute>) -> bool;
 
 /// `place`: the actor gets `addr`, given who holds the address it carries.
@@ -1007,7 +1008,8 @@ pub open spec fn is_version_claim(claim: Attribute, policy: Policy) -> bool {
 }
 
 /// Policy approved the actor as `approved`, and then it got its granted address, for claims that are exactly: the anchors
-/// among `authenticated` and `config`, what every trusted service `vended` for them, and `own`, the visa service's address.
+/// among `authenticated` and `config`, what every trusted service `vended` for them (none is asked about
+/// the visa service itself), and `own`, the visa service's address.
 pub open spec fn admitted_with(
     actor: Actor, snapshot: PolicySnapshot, authenticated: Seq<Attribute>, asserted: Seq<Attribute>,
     approved: Actor, config: Attribute, vended: Seq<Attribute>, own: Seq<Attribute>, now: int,
@@ -1015,7 +1017,7 @@ pub open spec fn admitted_with(
     let anchors = authenticated.push(config).filter(|c: Attribute| is_anchor_claim(snapshot, c));
     let known = anchors + vended;
     let claims = known + own;
-    // The policy's version is among them, and every trusted service answered.
+    // The policy's version is among them, and every trusted service that had to be asked answered.
     &&& is_version_claim(config, snapshot_policy(snapshot))
     &&& vended_for(snapshot, anchors, vended)
     &&& forall|c: Attribute| #[trigger] vended.contains(c) ==> may_vend(snapshot, c)
