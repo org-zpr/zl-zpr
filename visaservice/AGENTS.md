@@ -10,9 +10,9 @@
   database state.
 
 ## Proven code
-- `libeval`, and in `vs` the path of a visa request (the `verus!` blocks in
-  `src/visareq_worker.rs`, `src/visa_policy.rs` and `src/visa_mgr.rs`), are formally
-  proven. The rules, assumptions, examples and habits in `libeval/AGENTS.md` hold for both
+- `libeval`, and in `vs` everything in a `verus!` block (visa requests, revocation,
+  freshness, joining, renewals and login nonces), are formally proven. The rules,
+  assumptions, examples and habits in `libeval/AGENTS.md` hold for both
   crates: a contract or an assumption changes only with the operator's approval.
 - Each crate has its own `src/verus_specs.rs`, `trusted.txt` and `verify.sh`.
   Specs of types both crates use are in `libeval`'s.

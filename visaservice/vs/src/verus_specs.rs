@@ -5,14 +5,19 @@
 //! types `libeval` uses too (packets, hits, addresses, times) are in its own spec module.
 use crate::assembly::Assembly;
 use crate::config::{MAX_CLOCK_SKEW_SECS, VS_CN};
-use crate::connection_control::{ATTR_KEY_VS_IDENT, AddrClaim, ConnectionControl};
+use crate::connection_control::{
+    ATTR_KEY_VS_IDENT, AddrClaim, ConnectionControl, ProvenRenewal, UserNamespaceChange,
+};
 use crate::db::VisaMetadata;
 use crate::error::ServiceError;
 use crate::freshness::{Change, Current, Enrichment, Freshness, Identity, Input, Stamp, State};
 use crate::journal::Outcome;
 use crate::journal::mark::{Invalidation, Reading, Scope as MarkScope, VisaReach};
+use crate::login_nonce::{Issued, LoginNonceStore, Reservation};
 use crate::net_mgr::NetMgr;
+use crate::oidc::{OidcTrustedService, ValidatedToken};
 use crate::policy_mgr::PolicySnapshot;
+use crate::trusted_services::{session_auth_time_key, session_iat_key, session_sub_key};
 use crate::visa_mgr::{VisaMgr, VisaWithMetadata};
 use crate::visareq_worker::{Judged, VisaLifetimes};
 use libeval::actor::{Actor, Role};
@@ -1139,6 +1144,423 @@ pub(crate) open spec fn may_join(actor: Actor, blobs: Seq<AuthBlob>, asserted: S
 /// `approve_adapter_or_node` only: whoever has the visa service's CN has its address.
 pub open spec fn vs_at_own_address(actor: Actor) -> bool {
     actor_cn(attrs(actor)) == Some(VS_CN@) ==> (cached_addr(actor) matches Some(addr) && own_address(addr))
+}
+
+// ---- Login nonces ----
+
+/// The epoch of a VS-API session: a later session of a node has a larger one.
+pub uninterp spec fn epoch_of(session: Seq<char>) -> u64;
+
+// TRUSTED: parses the session's text as a number, 0 if it is none; session_epoch_is_the_position checks it.
+pub assume_specification[ crate::link_state::session_epoch ](session: Option<&str>) -> (epoch: u64)
+    ensures session matches Some(session) ==> epoch == epoch_of(session@);
+
+/// The nonces that `keeps` accepts.
+pub open spec fn kept_nonces(nonces: Map<Seq<char>, Issued>, keeps: spec_fn(Issued) -> bool) -> Map<Seq<char>, Issued> {
+    nonces.restrict(nonces.dom().filter(|text: Seq<char>| keeps(nonces[text])))
+}
+
+/// The nonces that can still be used at `now`.
+pub open spec fn unexpired(nonces: Map<Seq<char>, Issued>, now: int) -> Map<Seq<char>, Issued> {
+    kept_nonces(nonces, |n: Issued| now <= n.expires)
+}
+
+/// The nonces without those the actor holds under another session.
+pub open spec fn of_session(nonces: Map<Seq<char>, Issued>, actor: IpAddr, session: Seq<char>) -> Map<Seq<char>, Issued> {
+    kept_nonces(nonces, |n: Issued| n.actor != actor || n.session == session)
+}
+
+/// The unexpired nonces, without those the actor holds under another session.
+pub open spec fn current_nonces(nonces: Map<Seq<char>, Issued>, actor: IpAddr, session: Seq<char>, now: int) -> Map<Seq<char>, Issued> {
+    of_session(unexpired(nonces, now), actor, session)
+}
+
+/// The nonce is the actor's, under a later session than `session`.
+pub open spec fn is_newer(nonce: Issued, actor: IpAddr, session: Seq<char>) -> bool {
+    nonce.actor == actor && epoch_of(nonce.session) > epoch_of(session)
+}
+
+/// The actor holds a nonce under a later session than `session`.
+pub open spec fn newer_session(nonces: Map<Seq<char>, Issued>, actor: IpAddr, session: Seq<char>) -> bool {
+    exists|text: Seq<char>| #[trigger] nonces.contains_key(text) && is_newer(nonces[text], actor, session)
+}
+
+/// The nonce was issued to this actor in this session, has not expired, and no login holds it.
+pub open spec fn is_usable(nonces: Map<Seq<char>, Issued>, nonce: Seq<char>, actor: IpAddr, session: Seq<char>, now: int) -> bool {
+    &&& nonces.contains_key(nonce)
+    &&& nonces[nonce].actor == actor && nonces[nonce].session == session
+    &&& now <= nonces[nonce].expires
+    &&& !nonces[nonce].held
+}
+
+/// The nonces with one of them held by a login, or no longer.
+pub open spec fn with_held(nonces: Map<Seq<char>, Issued>, nonce: Seq<char>, held: bool) -> Map<Seq<char>, Issued> {
+    nonces.insert(nonce, Issued { held, ..nonces[nonce] })
+}
+
+/// The nonces after one was presented: held if it was `accepted`, left alone if another login holds it, else gone.
+pub open spec fn after_presenting(nonces: Map<Seq<char>, Issued>, nonce: Seq<char>, accepted: bool) -> Map<Seq<char>, Issued> {
+    if accepted {
+        with_held(nonces, nonce, true)
+    } else if nonces.contains_key(nonce) && nonces[nonce].held {
+        nonces
+    } else {
+        nonces.remove(nonce)
+    }
+}
+
+// TRUSTED: opaque; its contracts only name the state it holds under its lock.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub(crate) struct ExLoginNonceStore(LoginNonceStore);
+
+// TRUSTED: opaque; [holds_nonce] names the nonce it holds. Its `Drop` hands the nonce back (`State::hand_back`, proven),
+// which login_nonce.rs tests.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub(crate) struct ExReservation<'a>(Reservation<'a>);
+
+/// The nonce store held this state when it was asked.
+pub uninterp spec fn nonces_were(state: crate::login_nonce::State) -> bool;
+
+/// The reservation is that of the nonce with this text.
+pub(crate) uninterp spec fn holds_nonce(reservation: Reservation<'_>, nonce: Seq<char>) -> bool;
+
+// TRUSTED: takes the lock and does what `State::reserve` does, which is proven. Every writer under the lock is a proven
+// function of `State` that keeps its invariant.
+pub(crate) assume_specification<'a>[ LoginNonceStore::consume ](
+    store: &'a LoginNonceStore, nonce: &str, actor: IpAddr, session: &str, now: SystemTime,
+) -> (reserved: Option<Reservation<'a>>)
+    ensures
+        reserved matches Some(reservation) ==> holds_nonce(reservation, nonce@)
+            && exists|state: crate::login_nonce::State| #[trigger] nonces_were(state)
+                && is_usable(state.nonces(), nonce@, actor, session@, instant(now));
+
+// ---- Renewals ----
+
+// TRUSTED: opaque; the functions below name what its fields say.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExOidcTrustedService(OidcTrustedService);
+
+// TRUSTED: opaque; the functions below name what its fields say.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExValidatedToken(ValidatedToken);
+
+/// The identity provider's name in policy, which its claims carry as their source.
+pub uninterp spec fn provider_id(provider: OidcTrustedService) -> Seq<char>;
+
+/// How long after its token was minted a login or renewal ends.
+pub uninterp spec fn provider_lifetime(provider: OidcTrustedService) -> int;
+
+/// When a login made at `auth_time` ends however often it is renewed; `None` if policy sets no such limit.
+pub uninterp spec fn login_ceiling(provider: OidcTrustedService, auth_time: int) -> Option<int>;
+
+/// The attribute that policy maps the provider's subject to, if any.
+pub uninterp spec fn subject_key(provider: OidcTrustedService) -> Option<Seq<char>>;
+
+/// The policy declares the provider for this issuer.
+pub uninterp spec fn provider_for(snapshot: PolicySnapshot, issuer: Seq<char>, provider: OidcTrustedService) -> bool;
+
+/// `token` is what the blob's token says, and the provider vouches for it: it is signed by the provider's keys, meant for
+/// this client, from an allowed domain, and neither expired nor minted in the future, give or take the clock skew the
+/// provider is allowed. Nothing is said of its nonce, which a renewal doesn't check.
+pub uninterp spec fn token_proven(provider: OidcTrustedService, blob: OidcBlob, token: ValidatedToken) -> bool;
+
+/// The token's subject.
+pub uninterp spec fn token_sub(token: ValidatedToken) -> Seq<char>;
+
+/// When the user logged in, by the token.
+pub uninterp spec fn token_auth_time(token: ValidatedToken) -> int;
+
+/// When the token was minted.
+pub uninterp spec fn token_iat(token: ValidatedToken) -> int;
+
+/// The number of seconds the text spells, if it is one.
+pub uninterp spec fn seconds_in(text: Seq<char>) -> Option<u64>;
+
+/// The clock can represent the time.
+pub uninterp spec fn representable(time: int) -> bool;
+
+// TRUSTED: returns a field.
+pub assume_specification[ OidcTrustedService::id ](provider: &OidcTrustedService) -> (id: &str)
+    ensures id@ == provider_id(*provider);
+
+// TRUSTED: a field, as a span of seconds.
+pub assume_specification[ OidcTrustedService::lifetime ](provider: &OidcTrustedService) -> (lifetime: Duration)
+    ensures nanos(lifetime) == provider_lifetime(*provider);
+
+// TRUSTED: adds a constant span to the time; the tests in oidc/store.rs check it.
+pub assume_specification[ OidcTrustedService::session_ceiling ](provider: &OidcTrustedService, auth_time: SystemTime) -> (ceiling: Option<SystemTime>)
+    ensures instant_of(ceiling) == login_ceiling(*provider, instant(auth_time));
+
+// TRUSTED: looks `sub` up in the provider's mapping.
+pub(crate) assume_specification[ OidcTrustedService::mapped_sub_key ](provider: &OidcTrustedService) -> (key: Option<String>)
+    ensures match key { Some(key) => subject_key(*provider) == Some(key@), None => subject_key(*provider) is None };
+
+// TRUSTED: maps the token's claims by the provider's mapping, with the provider's id and this expiry on each (tests in
+// oidc/store.rs). Installing a policy that maps one to an attribute only ZPR may set is refused
+// (test_reserved_attributes_are_refused).
+pub assume_specification[ OidcTrustedService::map_claims ](provider: &OidcTrustedService, token: &ValidatedToken, expires: SystemTime) -> (result: Result<Vec<Attribute>, ServiceError>)
+    ensures
+        result matches Ok(claims) ==> forall|i: int| 0 <= i < claims@.len() ==>
+            provider_claim(#[trigger] claims@[i], provider_id(*provider), instant(expires))
+            && attr_key(claims@[i]) != key::USER_AUTHORITY@;
+
+// TRUSTED: compares the issuer with those of the snapshot's providers; the contract only names the answer.
+pub assume_specification[ PolicySnapshot::oidc_service_for_issuer ](snapshot: &PolicySnapshot, issuer: &str) -> (provider: Option<Arc<OidcTrustedService>>)
+    ensures provider matches Some(provider) ==> provider_for(*snapshot, issuer@, *provider);
+
+// TRUSTED: joins the two texts; test_session_keys checks it.
+pub(crate) assume_specification[ session_sub_key ](source: &str) -> (key: String)
+    ensures key@ == sub_record(source@);
+
+// TRUSTED: joins the two texts; test_session_keys checks it.
+pub(crate) assume_specification[ session_auth_time_key ](source: &str) -> (key: String)
+    ensures key@ == auth_time_record(source@);
+
+// TRUSTED: joins the two texts; test_session_keys checks it.
+pub(crate) assume_specification[ session_iat_key ](source: &str) -> (key: String)
+    ensures key@ == iat_record(source@);
+
+/// The attributes that record a login on the actor: its subject, when it was made, and when its latest token was minted.
+pub open spec fn sub_record(source: Seq<char>) -> Seq<char> { "zpr.session_sub."@ + source }
+pub open spec fn auth_time_record(source: Seq<char>) -> Seq<char> { "zpr.session_auth_time."@ + source }
+pub open spec fn iat_record(source: Seq<char>) -> Seq<char> { "zpr.session_iat."@ + source }
+
+/// The instant, if there is a time.
+pub open spec fn instant_of(time: Option<SystemTime>) -> Option<int> {
+    match time { Some(time) => Some(instant(time)), None => None }
+}
+
+/// When a credential ends: `lifetime` after its token was minted, or at the login's ceiling if that is sooner. At the
+/// minting itself if the clock can't represent the sum.
+pub open spec fn credential_end(iat: int, ceiling: Option<int>, lifetime: int) -> int {
+    let end = if representable(iat + lifetime) { iat + lifetime } else { iat };
+    match ceiling { Some(ceiling) if ceiling < end => ceiling, _ => end }
+}
+
+/// The actor holds exactly this value of `key` from the provider `id`, and it has not expired.
+pub open spec fn anchored(held: Map<Seq<char>, Attribute>, id: Seq<char>, key: Seq<char>, value: Seq<char>, now: int) -> bool {
+    holds_only(held, key, value) && attr_source(held[key]) == id && attr_expires(held[key]) > now
+}
+
+/// The actor's record of its login at the provider `id`, unexpired: this subject, login time and latest minting time.
+pub open spec fn carries_login(held: Map<Seq<char>, Attribute>, id: Seq<char>, sub: Seq<char>, auth_time: u64, iat: u64, now: int) -> bool {
+    &&& anchored(held, id, sub_record(id), sub, now)
+    &&& exists|text: Seq<char>| #[trigger] anchored(held, id, auth_time_record(id), text, now) && seconds_in(text) == Some(auth_time)
+    &&& exists|text: Seq<char>| #[trigger] anchored(held, id, iat_record(id), text, now) && seconds_in(text) == Some(iat)
+}
+
+/// The token continues the login that the actor carries from the provider.
+pub open spec fn continues_login(held: Map<Seq<char>, Attribute>, provider: OidcTrustedService, token: ValidatedToken, now: int) -> bool {
+    let id = provider_id(provider);
+    // The same provider admitted the actor.
+    &&& holds_only(held, key::USER_AUTHORITY@, id)
+    // The same subject, as the actor's attribute and as the login's own record.
+    &&& subject_key(provider) matches Some(key) && holds_only(held, key, token_sub(token))
+    // The same login, by a token minted later than the last one.
+    &&& exists|iat: u64| iat < epoch_secs(token_iat(token))
+        && #[trigger] carries_login(held, id, token_sub(token), epoch_secs(token_auth_time(token)), iat, now)
+}
+
+/// The claim is the provider's and ends at `expires`: never a CN or a device authority, and a user authority only its own.
+pub open spec fn provider_claim(claim: Attribute, id: Seq<char>, expires: int) -> bool {
+    &&& attr_source(claim) == id && attr_expires(claim) == expires
+    &&& attr_key(claim) != key::CN@ && attr_key(claim) != key::DEVICE_AUTHORITY@
+    &&& attr_key(claim) == key::USER_AUTHORITY@ ==> is_only_value(claim, id)
+}
+
+/// The claims start with the user authority of the provider `id` and the record of the login: the token's subject, and
+/// when the login and the token were made.
+pub open spec fn records_login(claims: Seq<Attribute>, id: Seq<char>, token: ValidatedToken) -> bool {
+    &&& claims.len() >= 4
+    &&& attr_key(claims[0]) == key::USER_AUTHORITY@ && is_only_value(claims[0], id)
+    &&& attr_key(claims[1]) == sub_record(id) && is_only_value(claims[1], token_sub(token))
+    &&& attr_key(claims[2]) == auth_time_record(id) && attr_values(claims[2]).len() == 1
+    &&& is_number_text(epoch_secs(token_auth_time(token)), first_text(claims[2]))
+    &&& attr_key(claims[3]) == iat_record(id) && attr_values(claims[3]).len() == 1
+    &&& is_number_text(epoch_secs(token_iat(token)), first_text(claims[3]))
+}
+
+/// What the actor at `addr` holds from the login service `source` was withdrawn, or was never known, when asked.
+pub open spec fn claims_withdrawn(addr: IpAddr, source: Seq<char>) -> bool {
+    exists|state: State| #[trigger] freshness_was(state) && !claims_stand(state, addr, source)
+}
+
+/// What the actor holds from the login service `source` had not been withdrawn when asked.
+pub open spec fn claims_stood(actor: Actor, source: Seq<char>) -> bool {
+    &&& cached_addr(actor) is Some
+    &&& exists|state: State| #[trigger] freshness_was(state) && claims_stand(state, cached_addr(actor)->0, source)
+}
+
+/// `renews_login`, by this provider and token at `now`.
+pub open spec fn renews_login_by(
+    actor: Actor, snapshot: PolicySnapshot, blob: OidcBlob, claims: Seq<Attribute>,
+    provider: OidcTrustedService, token: ValidatedToken, now: int,
+) -> bool {
+    let (id, iat) = (provider_id(provider), token_iat(token));
+    let end = credential_end(iat, login_ceiling(provider, token_auth_time(token)), provider_lifetime(provider));
+    &&& clock_read(now)
+    // The provider that policy declares for the blob's issuer vouches for the token.
+    &&& provider_for(snapshot, blob.issuer@, provider) && token_proven(provider, blob, token)
+    // It continues the login that the actor carries, and what the actor holds from the provider was not withdrawn.
+    &&& continues_login(attrs(actor), provider, token, now)
+    &&& claims_stood(actor, id)
+    // The renewal is not over yet, and every claim is the provider's and ends with it.
+    &&& now < end
+    &&& forall|i: int| 0 <= i < claims.len() ==> provider_claim(#[trigger] claims[i], id, end)
+    // The login's record moves on to this token.
+    &&& records_login(claims, id, token)
+}
+
+/// `reauthenticate_oidc_blob`: the blob's token renews the login that the actor carries, and gives these claims.
+pub open spec fn renews_login(actor: Actor, snapshot: PolicySnapshot, blob: OidcBlob, claims: Seq<Attribute>) -> bool {
+    exists|provider: OidcTrustedService, token: ValidatedToken, now: int|
+        #[trigger] renews_login_by(actor, snapshot, blob, claims, provider, token, now)
+}
+
+/// `reauthenticate_ss_blob`: the blob proves the actor's own device again, and gives these claims.
+pub open spec fn renews_device(actor: Actor, snapshot: PolicySnapshot, blob: SelfSignedBlob, claims: Seq<Attribute>) -> bool {
+    // The actor was admitted by bootstrap, and the blob's CN is its own.
+    &&& holds_only(attrs(actor), key::DEVICE_AUTHORITY@, key::AUTHORITY_METHOD_BOOTSTRAP@)
+    &&& actor_cn(attrs(actor)) == Some(blob.cn@)
+    // The blob proves that CN now, under this policy, by a key that isn't revoked.
+    &&& blob_proves_device(snapshot, blob)
+    // It renews the device authority and the CN, and nothing else.
+    &&& claims.len() == 2 && is_device_authority(claims[0]) && is_cn_claim(claims[1], blob.cn@)
+}
+
+/// The request is a node's, for its own actor.
+pub open spec fn is_own_actor(actor: Actor, addr: IpAddr, via: IpAddr) -> bool {
+    addr == via && is_node_actor(attrs(actor))
+}
+
+/// The actor docks at the node `via`.
+pub open spec fn docks_via(held: Map<Seq<char>, Attribute>, via: IpAddr) -> bool {
+    held.contains_key(key::CONNECT_VIA@) && attr_values(held[key::CONNECT_VIA@]).len() == 1
+        && address_in(first_text(held[key::CONNECT_VIA@])) == Some(via)
+}
+
+/// The node `via` may ask to renew the actor at `addr`: a node its own, in that actor's current session, and else the node
+/// at which the actor docks.
+pub open spec fn may_ask(actor: Actor, addr: IpAddr, via: IpAddr, session: Option<Seq<char>>) -> bool {
+    if is_own_actor(actor, addr, via) {
+        session is Some && holds_only(attrs(actor), key::SESSION@, session->0)
+    } else {
+        docks_via(attrs(actor), via)
+    }
+}
+
+/// The blobs are exactly these: at most one for the device, one for the user, and no other kind.
+pub open spec fn is_blob_split(blobs: Seq<AuthBlob>, device: Option<SelfSignedBlob>, user: Option<OidcBlob>) -> bool {
+    &&& blobs.len() == (if device is Some { 1int } else { 0 }) + (if user is Some { 1int } else { 0 })
+    &&& device matches Some(blob) ==> blobs.contains(AuthBlob::SS(blob))
+    &&& user matches Some(blob) ==> blobs.contains(AuthBlob::Oidc(blob))
+}
+
+/// There is at least one blob, and they are exactly these.
+pub open spec fn right_blobs(blobs: Seq<AuthBlob>, device: Option<SelfSignedBlob>, user: Option<OidcBlob>) -> bool {
+    blobs.len() > 0 && is_blob_split(blobs, device, user)
+}
+
+/// The login service that gave the actor its user authority, if policy declares it as one.
+pub open spec fn login_backing(snapshot: PolicySnapshot, held: Map<Seq<char>, Attribute>) -> Option<Seq<char>> {
+    if held.contains_key(key::USER_AUTHORITY@) && attr_values(held[key::USER_AUTHORITY@]).len() == 1
+        && login_service(snapshot, first_text(held[key::USER_AUTHORITY@])) {
+        Some(first_text(held[key::USER_AUTHORITY@]))
+    } else {
+        None
+    }
+}
+
+/// The visa service issued the nonce to the actor in its current session; it was free and unexpired, and the reservation
+/// holds it now.
+pub(crate) open spec fn login_nonce_held(reservation: Reservation<'_>, actor: Actor, addr: IpAddr, nonce: Seq<char>) -> bool {
+    &&& holds_nonce(reservation, nonce)
+    &&& exists|state: crate::login_nonce::State, session: Seq<char>, now: int| #[trigger] nonces_were(state) && #[trigger] clock_read(now)
+        && #[trigger] holds_only(attrs(actor), key::SESSION@, session) && is_usable(state.nonces(), nonce, addr, session, now)
+}
+
+/// `prove_renewal`: the change is one the request may make to the actor, and the blobs prove it.
+pub(crate) open spec fn rightly_proven(
+    proven: ProvenRenewal, actor: Actor, snapshot: PolicySnapshot, addr: IpAddr, via: IpAddr,
+    device: Option<&SelfSignedBlob>, user: Option<&OidcBlob>, nonce: Option<Reservation<'_>>,
+) -> bool {
+    let held = attrs(actor);
+    let backing = login_backing(snapshot, held);
+    // A node's own device, for the changes that only a node may make to its own actor.
+    let own = is_own_actor(actor, addr, via) && device is Some;
+    // A device blob comes exactly if the actor has a device authority, and it renews that device.
+    &&& device is Some == held.contains_key(key::DEVICE_AUTHORITY@)
+    &&& match device {
+        Some(blob) => renews_device(actor, snapshot, *blob, proven.device@),
+        None => proven.device@.len() == 0,
+    }
+    &&& match proven.change {
+        // A renewal: a login token comes exactly if the actor's user authority is from a login, and continues that login.
+        UserNamespaceChange::Keep => {
+            &&& user is Some == backing is Some
+            &&& own && user is None ==> !held.contains_key(key::USER_AUTHORITY@)
+            &&& match user {
+                Some(blob) => renews_login(actor, snapshot, *blob, proven.user@),
+                None => proven.user@.len() == 0,
+            }
+        },
+        // A login, on an actor without a user authority or with a login whose claims were withdrawn. Its token is proven
+        // with its nonce, which the visa service issued to this actor in its current session, and which this request holds.
+        UserNamespaceChange::Gain => {
+            &&& own
+            &&& match backing {
+                Some(service) => claims_withdrawn(addr, service),
+                None => !held.contains_key(key::USER_AUTHORITY@),
+            }
+            &&& user matches Some(blob) && {
+                &&& exists|service: Seq<char>| login_proven(snapshot, *blob, service)
+                &&& forall|i: int| 0 <= i < proven.user@.len() ==> login_claim(snapshot, *blob, #[trigger] proven.user@[i])
+                &&& nonce matches Some(reservation) && login_nonce_held(reservation, actor, addr, blob.nonce@)
+            }
+        },
+        // A logout: the actor has a user authority, and no user claim is proven.
+        UserNamespaceChange::Drop => own && user is None && held.contains_key(key::USER_AUTHORITY@) && proven.user@.len() == 0,
+    }
+}
+
+/// The key is that of a CN or an authority.
+pub open spec fn is_login_key(k: Seq<char>) -> bool {
+    k == key::CN@ || k == key::DEVICE_AUTHORITY@ || k == key::USER_AUTHORITY@
+}
+
+/// One more blob of a kind that wasn't there.
+pub proof fn lemma_blob_split(blobs: Seq<AuthBlob>, device: Option<SelfSignedBlob>, user: Option<OidcBlob>, blob: AuthBlob)
+    requires is_blob_split(blobs, device, user),
+    ensures
+        blob matches AuthBlob::SS(ss) ==> (device is None ==> is_blob_split(blobs.push(blob), Some(ss), user)),
+        blob matches AuthBlob::Oidc(login) ==> (user is None ==> is_blob_split(blobs.push(blob), device, Some(login))),
+{
+    let more = blobs.push(blob);
+    assert(more[blobs.len() as int] == blob);
+    assert forall|b: AuthBlob| #[trigger] blobs.contains(b) implies more.contains(b) by {
+        let i = choose|i: int| 0 <= i < blobs.len() && blobs[i] == b;
+        assert(more[i] == b);
+    }
+}
+
+/// No record of a login is a CN or an authority.
+pub proof fn lemma_anchor_keys(id: Seq<char>)
+    ensures
+        !is_login_key(sub_record(id)), !is_login_key(auth_time_record(id)), !is_login_key(iat_record(id)),
+        key::USER_AUTHORITY@ != key::CN@, key::USER_AUTHORITY@ != key::DEVICE_AUTHORITY@,
+{
+    reveal_strlit("zpr.session_sub.");
+    reveal_strlit("zpr.session_auth_time.");
+    reveal_strlit("zpr.session_iat.");
+    reveal_strlit("device.zpr.adapter.cn");
+    reveal_strlit("device.zpr.authority");
+    reveal_strlit("user.zpr.authority");
+    assert(sub_record(id)[0] == 'z' && auth_time_record(id)[0] == 'z' && iat_record(id)[0] == 'z');
+    assert(key::CN@[0] == 'd' && key::DEVICE_AUTHORITY@[0] == 'd' && key::USER_AUTHORITY@[0] == 'u');
 }
 
 // ---- Lemmas about joining ----

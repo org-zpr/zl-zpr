@@ -32,6 +32,9 @@
 //! and the node simply asks for a new one. Expired and stale-session entries are
 //! swept opportunistically on every mint and consume, so no background task and
 //! no disconnect hook is needed.
+//!
+//! What the store holds is [State], whose functions are proven with Verus; the
+//! store itself only takes the lock, which the verifier can't read.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -39,11 +42,27 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use vstd::prelude::*;
 
 use crate::config;
+use crate::link_state::session_epoch;
+#[cfg(verus_only)]
+use crate::verus_specs::*;
+use crate::visareq_worker::later;
+#[cfg(verus_only)]
+use libeval::verus_specs::*;
+#[cfg(verus_only)]
+use vstd::{
+    laws_eq::group_laws_eq,
+    std_specs::{cmp::PartialEqSpec, hash::*},
+};
 
 /// Number of random bytes in a nonce (encoded as unpadded base64url on the wire).
 const NONCE_LEN: usize = 32;
+
+verus! {
+
+broadcast use {group_hash_axioms, group_laws_eq, axiom_address_is_key, lemma_text_keys, lemma_no_entries};
 
 /// Why a nonce could not be minted.
 #[derive(Debug, PartialEq, Eq)]
@@ -59,7 +78,7 @@ pub(crate) enum MintError {
 }
 
 /// One outstanding nonce: whom it was issued to and until when it is usable.
-struct Entry {
+pub struct Entry {
     /// ZPR address of the node actor the nonce was issued to.
     actor: IpAddr,
     /// VS-API session epoch (`zpr.session`) of that actor at mint time.
@@ -71,9 +90,371 @@ struct Entry {
     reserved: bool,
 }
 
-/// The set of outstanding login nonces, keyed by the nonce text.
+/// An outstanding nonce, as the contracts see it.
+#[allow(dead_code)]
+pub ghost struct Issued {
+    /// The actor and the session it was issued to.
+    pub actor: IpAddr,
+    pub session: Seq<char>,
+    /// The last instant at which it is usable.
+    pub expires: int,
+    /// Whether a login holds it.
+    pub held: bool,
+}
+
+impl DeepView for Entry {
+    type V = Issued;
+
+    closed spec fn deep_view(&self) -> Issued {
+        Issued { actor: self.actor, session: self.session@, expires: instant(self.expires), held: self.reserved }
+    }
+}
+
+/// The outstanding login nonces, by the nonce text: what [LoginNonceStore]
+/// holds under its lock.
+pub struct State {
+    entries: HashMap<String, Entry>,
+}
+
+impl State {
+    /// The outstanding nonces, by their text.
+    pub closed spec fn nonces(self) -> Map<Seq<char>, Issued> {
+        self.entries.deep_view()
+    }
+
+    /// The map is sound.
+    pub closed spec fn inv(self) -> bool {
+        hash_map_inv(&self.entries)
+    }
+
+    /// A state without nonces.
+    fn new() -> (state: State)
+        ensures
+            state.inv(),
+            // No nonce is outstanding.
+            state.nonces() == Map::<Seq<char>, Issued>::empty(),
+    {
+        State { entries: HashMap::new() }
+    }
+
+    /// Issue a fresh nonce ([LoginNonceStore::mint]), usable for `ttl` from
+    /// `now`, unless the actor session holds `max` already.
+    fn mint(&mut self, actor: IpAddr, session: &str, now: SystemTime, ttl: Duration, max: usize) -> (result: Result<(String, SystemTime), MintError>)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            // The new nonce is for this actor and session, free, and expires at most `ttl` from now. The actor's nonces
+            // of other sessions are gone; nobody else's change, unless expired.
+            result matches Ok((nonce, expires)) ==> instant(expires) <= instant(now) + nanos(ttl)
+                && final(self).nonces() == current_nonces(old(self).nonces(), actor, session@, instant(now)).insert(
+                    nonce@, Issued { actor, session: session@, expires: instant(expires), held: false }),
+            // An older session gets none, and takes none from the newer one.
+            result matches Err(MintError::StaleSession) <==> newer_session(unexpired(old(self).nonces(), instant(now)), actor, session@),
+            result matches Err(MintError::StaleSession) ==> final(self).nonces() == unexpired(old(self).nonces(), instant(now)),
+            // Any other refusal issues none.
+            result matches Err(why) ==> why is StaleSession
+                || final(self).nonces() == current_nonces(old(self).nonces(), actor, session@, instant(now)),
+    {
+        self.sweep(now);
+        if self.has_newer(&actor, session) {
+            return Err(MintError::StaleSession);
+        }
+        // Entries this actor holds under an older session can never be used
+        // again (`reserve` checks the session), so drop them rather than let
+        // them count against the new session's quota.
+        self.drop_other_sessions(&actor, session);
+        if self.outstanding(&actor) >= max {
+            return Err(MintError::QuotaExceeded);
+        }
+        let nonce = random_nonce()?;
+        let expires = whole_seconds(later(now, ttl));
+        self.put(nonce.clone(), Entry { actor, session: session.to_string(), expires, reserved: false });
+        Ok((nonce, expires))
+    }
+
+    /// Mark `nonce` as held by a login ([LoginNonceStore::consume]), if it
+    /// may be used by `actor` in `session` at `now`.
+    fn reserve(&mut self, nonce: &str, actor: &IpAddr, session: &str, now: SystemTime) -> (reserved: bool)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            // A login gets the nonce exactly if it was issued to this actor and session, has not expired, and no login holds it.
+            reserved == is_usable(old(self).nonces(), nonce@, *actor, session@, instant(now)),
+            // It is then held. One that another login holds stays as it is. Any other refused one is gone.
+            final(self).nonces() == unexpired(after_presenting(old(self).nonces(), nonce@, reserved), instant(now)),
+    {
+        let reserved = match self.take(nonce) {
+            // Held by another login: refused, and left to it.
+            Some(entry) if entry.reserved => {
+                self.put(nonce.to_string(), entry);
+                proof { assert(self.nonces() =~= old(self).nonces()); }
+                false
+            }
+            Some(entry) => {
+                let usable = entry.actor == *actor && entry.session.as_str() == session && now <= entry.expires;
+                if usable {
+                    self.put(nonce.to_string(), Entry { reserved: true, ..entry });
+                    proof { assert(self.nonces() =~= with_held(old(self).nonces(), nonce@, true)); }
+                }
+                usable
+            }
+            None => {
+                proof { assert(old(self).nonces().remove(nonce@) =~= old(self).nonces()); }
+                false
+            }
+        };
+        self.sweep(now);
+        reserved
+    }
+
+    /// Remove a nonce for good ([Reservation::spend]).
+    fn spend(&mut self, nonce: &str)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            // A spent nonce is gone, and nothing else changes.
+            final(self).nonces() == old(self).nonces().remove(nonce@),
+    {
+        let _spent = self.take(nonce);
+    }
+
+    /// Clear a nonce's mark, if it is still stored: the login that held it
+    /// was cancelled.
+    fn hand_back(&mut self, nonce: &str)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            // A nonce handed back is no longer held, and keeps its actor, session and expiry. One that is gone stays gone.
+            final(self).nonces() == if old(self).nonces().contains_key(nonce@) {
+                with_held(old(self).nonces(), nonce@, false)
+            } else {
+                old(self).nonces()
+            },
+    {
+        if let Some(entry) = self.take(nonce) {
+            self.put(nonce.to_string(), Entry { reserved: false, ..entry });
+            proof { assert(self.nonces() =~= with_held(old(self).nonces(), nonce@, false)); }
+        } else {
+            proof { assert(old(self).nonces().remove(nonce@) =~= old(self).nonces()); }
+        }
+    }
+
+    /// Store an entry.
+    fn put(&mut self, nonce: String, entry: Entry)
+        requires old(self).inv(),
+        ensures final(self).inv(), final(self).nonces() == old(self).nonces().insert(nonce@, entry.deep_view()),
+    {
+        self.entries.insert(nonce, entry);
+    }
+
+    /// Remove an entry, and return it.
+    fn take(&mut self, nonce: &str) -> (entry: Option<Entry>)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).nonces() == old(self).nonces().remove(nonce@),
+            entry is Some == old(self).nonces().contains_key(nonce@),
+            entry matches Some(entry) ==> entry.deep_view() == old(self).nonces()[nonce@],
+    {
+        let entry = self.entries.remove(nonce);
+        proof { lemma_removed_by_text(old(self).entries, self.entries, nonce, entry); }
+        entry
+    }
+
+    /// Drop every entry whose expiry has passed.
+    fn sweep(&mut self, now: SystemTime)
+        requires old(self).inv(),
+        ensures final(self).inv(), final(self).nonces() == unexpired(old(self).nonces(), instant(now)),
+    {
+        let ghost keeps = |n: Issued| instant(now) <= n.expires;
+        self.keep(|entry: &Entry| -> (kept: bool) ensures kept == keeps(entry.deep_view()) { now <= entry.expires }, Ghost(keeps));
+    }
+
+    /// Drop every entry the actor holds under another session.
+    fn drop_other_sessions(&mut self, actor: &IpAddr, session: &str)
+        requires old(self).inv(),
+        ensures final(self).inv(), final(self).nonces() == of_session(old(self).nonces(), *actor, session@),
+    {
+        let ghost keeps = |n: Issued| n.actor != *actor || n.session == session@;
+        self.keep(|entry: &Entry| -> (kept: bool) ensures kept == keeps(entry.deep_view()) {
+            entry.actor != *actor || entry.session.as_str() == session
+        }, Ghost(keeps));
+    }
+
+    /// Keep the entries that `wanted` names, and drop the others. The verifier
+    /// has no contract for `HashMap::retain`, so the map is built again.
+    fn keep(&mut self, wanted: impl Fn(&Entry) -> bool, keeps: Ghost<spec_fn(Issued) -> bool>)
+        requires
+            old(self).inv(),
+            forall|entry: &Entry| #[trigger] wanted.requires((entry,)),
+            forall|entry: &Entry, kept: bool| #[trigger] wanted.ensures((entry,), kept) ==> kept == keeps@(entry.deep_view()),
+        ensures final(self).inv(), final(self).nonces() == kept_nonces(old(self).nonces(), keeps@),
+    {
+        let mut held: HashMap<String, Entry> = HashMap::new();
+        std::mem::swap(&mut self.entries, &mut held);
+        let ghost was = held;
+        for pair in it: held.into_iter()
+            invariant
+                self.inv(), hash_map_inv(&was), was == old(self).entries,
+                it.seq().to_set() == was@.kv_pairs(),
+                forall|entry: &Entry| #[trigger] wanted.requires((entry,)),
+                forall|entry: &Entry, kept: bool| #[trigger] wanted.ensures((entry,), kept) ==> kept == keeps@(entry.deep_view()),
+                // Of the entries looked at so far, exactly the wanted ones are kept, as they were.
+                forall|j: int| 0 <= j < it.index() && keeps@((#[trigger] it.seq()[j]).1.deep_view()) ==> self.nonces().contains_key(it.seq()[j].0@),
+                forall|text: Seq<char>| #[trigger] self.nonces().contains_key(text) ==> was.deep_view().contains_key(text)
+                    && self.nonces()[text] == was.deep_view()[text] && keeps@(was.deep_view()[text]),
+        {
+            let (nonce, entry) = pair;
+            proof {
+                assert(it.seq().to_set().contains(it.seq()[it.index() as int]));
+                lemma_entry_of_text(was, nonce);
+            }
+            if wanted(&entry) {
+                self.put(nonce, entry);
+            }
+        }
+        proof {
+            assert forall|text: Seq<char>| #[trigger] was.deep_view().contains_key(text) && keeps@(was.deep_view()[text])
+                implies self.nonces().contains_key(text) by {
+                lemma_text_of_nonce(was, text);
+                let nonce = choose|nonce: String| #[trigger] was@.contains_key(nonce) && nonce@ == text;
+                lemma_entry_of_text(was, nonce);
+                assert(was@.kv_pairs().contains((nonce, was@[nonce])));
+            }
+            assert(self.nonces() =~= kept_nonces(was.deep_view(), keeps@));
+        }
+    }
+
+    /// Whether the actor holds a nonce under a later session than `session`.
+    fn has_newer(&self, actor: &IpAddr, session: &str) -> (newer: bool)
+        requires self.inv(),
+        ensures newer == newer_session(self.nonces(), *actor, session@),
+    {
+        let epoch = session_epoch(Some(session));
+        for pair in it: self.entries.iter()
+            invariant
+                self.inv(), epoch == epoch_of(session@),
+                forall|nonce: String| #[trigger] self.entries@.contains_key(nonce) ==> it.seq().contains((&nonce, &self.entries@[nonce])),
+                forall|j: int| 0 <= j < it.seq().len() ==> self.entries@.contains_key(*(#[trigger] it.seq()[j]).0) && self.entries@[*it.seq()[j].0] == *it.seq()[j].1,
+                // None of those looked at so far is the actor's under a later session.
+                forall|j: int| 0 <= j < it.index() ==> !is_newer((#[trigger] it.seq()[j]).1.deep_view(), *actor, session@),
+        {
+            if pair.1.actor == *actor && session_epoch(Some(pair.1.session.as_str())) > epoch {
+                proof {
+                    lemma_entry_of_text(self.entries, *pair.0);
+                    assert(is_newer(self.nonces()[pair.0@], *actor, session@));
+                }
+                return true;
+            }
+        }
+        proof {
+            assert forall|text: Seq<char>| #[trigger] self.nonces().contains_key(text) implies !is_newer(self.nonces()[text], *actor, session@) by {
+                lemma_text_of_nonce(self.entries, text);
+                let nonce = choose|nonce: String| #[trigger] self.entries@.contains_key(nonce) && nonce@ == text;
+                lemma_entry_of_text(self.entries, nonce);
+            }
+        }
+        false
+    }
+
+    /// How many nonces the actor holds.
+    // TRUSTED: counts the actor's entries; no contract mentions the quota, which
+    // cap_refuses_mint_and_frees_on_consume_or_expiry tests.
+    #[verifier::external_body]
+    fn outstanding(&self, actor: &IpAddr) -> usize {
+        self.entries.values().filter(|e| e.actor == *actor).count()
+    }
+}
+
+/// An entry is found by the text of its nonce.
+proof fn lemma_entry_of_text(entries: HashMap<String, Entry>, nonce: String)
+    requires hash_map_inv(&entries), entries@.contains_key(nonce),
+    ensures entries.deep_view().contains_key(nonce@), entries.deep_view()[nonce@] == entries@[nonce].deep_view(),
+{
+    broadcast use lemma_hashmap_deepview_dom;
+    reveal(hash_map_deep_view_impl);
+    reveal(vstd::laws_eq::obeys_deep_eq);
+    assert(entries@.dom().map(|k: String| k.deep_view()).contains(nonce.deep_view()));
+    let found = choose|k: String| entries@.contains_key(k) && #[trigger] k.deep_view() == nonce.deep_view();
+    assert(found.eq_spec(&nonce));
+}
+
+/// Each text is that of an entry's nonce.
+proof fn lemma_text_of_nonce(entries: HashMap<String, Entry>, text: Seq<char>)
+    requires entries.deep_view().contains_key(text),
+    ensures exists|nonce: String| #[trigger] entries@.contains_key(nonce) && nonce@ == text,
+{
+    broadcast use lemma_hashmap_deepview_dom;
+    assert(entries@.dom().map(|k: String| k.deep_view()).contains(text));
+}
+
+/// Removing by a borrowed text removes the entry whose nonce reads the same.
+proof fn lemma_removed_by_text(before: HashMap<String, Entry>, after: HashMap<String, Entry>, nonce: &str, entry: Option<Entry>)
+    requires hash_map_inv(&before), hash_map_inv(&after), hash_map_remove_ensures(&before, &after, nonce, entry),
+    ensures
+        after.deep_view() == before.deep_view().remove(nonce@),
+        entry is Some == before.deep_view().contains_key(nonce@),
+        entry matches Some(entry) ==> entry.deep_view() == before.deep_view()[nonce@],
+{
+    if before.deep_view().contains_key(nonce@) {
+        lemma_text_of_nonce(before, nonce@);
+    }
+    if let Some(removed) = entry {
+        let key = choose|key: String| #[trigger] before@.contains_key(key) && key@ == nonce@ && before@[key] == removed
+            && after@ == before@.remove(key);
+        lemma_entry_of_text(before, key);
+    }
+    assert forall|text: Seq<char>| #[trigger] after.deep_view().contains_key(text)
+        == before.deep_view().remove(nonce@).contains_key(text)
+        && (after.deep_view().contains_key(text) ==> after.deep_view()[text] == before.deep_view()[text]) by {
+        if after.deep_view().contains_key(text) {
+            lemma_text_of_nonce(after, text);
+            let held = choose|held: String| #[trigger] after@.contains_key(held) && held@ == text;
+            lemma_entry_of_text(after, held);
+            lemma_entry_of_text(before, held);
+        }
+        if before.deep_view().contains_key(text) && text != nonce@ {
+            lemma_text_of_nonce(before, text);
+            let held = choose|held: String| #[trigger] before@.contains_key(held) && held@ == text;
+            assert(after@.contains_key(held));
+            lemma_entry_of_text(after, held);
+        }
+    }
+    assert(after.deep_view() =~= before.deep_view().remove(nonce@));
+}
+
+/// A new nonce: [NONCE_LEN] random bytes as base64url.
+///
+/// ## Errors
+/// The OS random source failed.
+// TRUSTED: OpenSSL's random bytes. No contract says that nobody can guess the text, or that no two are the same.
+#[verifier::external_body]
+fn random_nonce() -> (nonce: Result<String, MintError>)
+    ensures nonce matches Err(why) ==> why is Random,
+{
+    let mut bytes = [0u8; NONCE_LEN];
+    openssl::rand::rand_bytes(&mut bytes).map_err(|e| MintError::Random(e.to_string()))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Truncate `t` to whole seconds since the unix epoch. A time before it, which
+/// no working clock shows, stays as it is.
+// TRUSTED: the standard library's arithmetic; whole_seconds_is_never_later checks it.
+#[verifier::external_body]
+fn whole_seconds(t: SystemTime) -> (whole: SystemTime)
+    ensures instant(whole) <= instant(t),
+{
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(since) => UNIX_EPOCH + Duration::from_secs(since.as_secs()),
+        Err(_) => t,
+    }
+}
+
+} // verus!
+
+/// The set of outstanding login nonces ([State]), and their lifetime and limit.
 pub(crate) struct LoginNonceStore {
-    entries: Mutex<HashMap<String, Entry>>,
+    state: Mutex<State>,
     ttl: Duration,
     max_per_actor: usize,
 }
@@ -92,7 +473,7 @@ impl LoginNonceStore {
     /// A store with an explicit lifetime and per-actor limit (tests use small values).
     pub(crate) fn new(ttl: Duration, max_per_actor: usize) -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(State::new()),
             ttl,
             max_per_actor,
         }
@@ -114,39 +495,8 @@ impl LoginNonceStore {
         session: &str,
         now: SystemTime,
     ) -> Result<(String, SystemTime), MintError> {
-        let mut entries = self.lock();
-        Self::sweep(&mut entries, now);
-        let epoch = crate::link_state::session_epoch(Some(session));
-        if entries
-            .values()
-            .any(|e| e.actor == actor && crate::link_state::session_epoch(Some(&e.session)) > epoch)
-        {
-            return Err(MintError::StaleSession);
-        }
-        // Entries this actor holds under an older session can never be used
-        // again (consume checks the session), so drop them rather than let
-        // them count against the new session's quota.
-        entries.retain(|_, e| e.actor != actor || e.session == session);
-
-        let outstanding = entries.values().filter(|e| e.actor == actor).count();
-        if outstanding >= self.max_per_actor {
-            return Err(MintError::QuotaExceeded);
-        }
-
-        let mut bytes = [0u8; NONCE_LEN];
-        openssl::rand::rand_bytes(&mut bytes).map_err(|e| MintError::Random(e.to_string()))?;
-        let nonce = URL_SAFE_NO_PAD.encode(bytes);
-        let expires = whole_seconds(now + self.ttl);
-        entries.insert(
-            nonce.clone(),
-            Entry {
-                actor,
-                session: session.to_string(),
-                expires,
-                reserved: false,
-            },
-        );
-        Ok((nonce, expires))
+        self.lock()
+            .mint(actor, session, now, self.ttl, self.max_per_actor)
     }
 
     /// Reserve `nonce` for a login by `actor` in VS-API session `session`.
@@ -164,38 +514,19 @@ impl LoginNonceStore {
         session: &str,
         now: SystemTime,
     ) -> Option<Reservation<'_>> {
-        let mut entries = self.lock();
-        let reserved = match entries.get_mut(nonce) {
-            Some(entry) if entry.reserved => false,
-            Some(entry)
-                if entry.actor == actor && entry.session == session && now <= entry.expires =>
-            {
-                entry.reserved = true;
-                true
-            }
-            Some(_) => {
-                entries.remove(nonce);
-                false
-            }
-            None => false,
-        };
-        Self::sweep(&mut entries, now);
-        reserved.then(|| Reservation {
-            store: self,
-            nonce: nonce.to_string(),
-        })
+        self.lock()
+            .reserve(nonce, &actor, session, now)
+            .then(|| Reservation {
+                store: self,
+                nonce: nonce.to_string(),
+            })
     }
 
-    /// Drop every entry whose expiry has passed.
-    fn sweep(entries: &mut HashMap<String, Entry>, now: SystemTime) {
-        entries.retain(|_, e| now <= e.expires);
-    }
-
-    /// Lock the map. A poisoned lock only means another thread panicked while
-    /// holding it; the map itself is always left consistent (every mutation is
-    /// a single insert/remove/retain), so recover it rather than propagate.
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
-        self.entries
+    /// Lock the state. A poisoned lock only means another thread panicked while
+    /// holding it. That can lose nonces, whose nodes then ask for new ones, but
+    /// never brings a used one back, so recover it rather than propagate.
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -216,23 +547,15 @@ impl Reservation<'_> {
     /// Spend the nonce: the login reached a verdict, or was handed to the
     /// journal. Its drop then finds nothing to hand back.
     pub(crate) fn spend(self) {
-        self.store.lock().remove(&self.nonce);
+        self.store.lock().spend(&self.nonce);
     }
 }
 
 impl Drop for Reservation<'_> {
     /// Hand an unspent nonce back: clear its mark, if it is still stored.
     fn drop(&mut self) {
-        if let Some(entry) = self.store.lock().get_mut(&self.nonce) {
-            entry.reserved = false;
-        }
+        self.store.lock().hand_back(&self.nonce);
     }
-}
-
-/// Truncate `t` to whole seconds since the unix epoch.
-fn whole_seconds(t: SystemTime) -> SystemTime {
-    let secs = t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    UNIX_EPOCH + Duration::from_secs(secs)
 }
 
 #[cfg(test)]
@@ -331,7 +654,7 @@ mod tests {
         );
         assert!(s.consume(&n, A, "s1", t0()).is_none(), "and still reserved");
         assert!(
-            s.lock().contains_key(&n),
+            s.lock().entries.contains_key(&n),
             "a reserved nonce stays in the store"
         );
         drop(first);
@@ -344,7 +667,7 @@ mod tests {
         let s = store();
         let (n, _) = s.mint(A, "s1", t0()).unwrap();
         assert!(spend(&s, &n, A, "s1", t0()));
-        assert!(s.lock().is_empty());
+        assert!(s.lock().entries.is_empty());
     }
 
     #[test]
@@ -420,6 +743,15 @@ mod tests {
         );
     }
 
+    /// Checks the contract of [whole_seconds], before the epoch too.
+    #[test]
+    fn whole_seconds_is_never_later() {
+        let half = Duration::from_millis(500);
+        assert_eq!(whole_seconds(t0()), t0());
+        assert_eq!(whole_seconds(t0() + half), t0());
+        assert_eq!(whole_seconds(UNIX_EPOCH - half), UNIX_EPOCH - half);
+    }
+
     #[test]
     fn expiry_is_whole_seconds() {
         let s = store();
@@ -466,6 +798,180 @@ mod tests {
         s.mint(B, "s1", t0()).unwrap();
         let later = t0() + Duration::from_secs(301);
         assert!(!spend(&s, "nothing", A, "s1", later));
-        assert!(s.lock().is_empty(), "expired entries are swept on consume");
+        assert!(
+            s.lock().entries.is_empty(),
+            "expired entries are swept on consume"
+        );
     }
+}
+
+/// Examples of what login nonces are good for (see `libeval/AGENTS.md`).
+#[cfg(test)]
+mod nonce_spots {
+    use super::*;
+    use std::net::Ipv6Addr;
+    use vstd::pervasive::runtime_assert;
+
+    verus! {
+
+    // TRUSTED: test fixture; this many seconds.
+    #[verifier::external_body]
+    fn seconds(secs: u32) -> (span: Duration)
+        ensures nanos(span) == secs * 1_000_000_000,
+    {
+        Duration::from_secs(secs.into())
+    }
+
+    /// A state with one nonce, for [first] in session "7", and the nonce's text and expiry.
+    fn one_nonce() -> (issued: (State, String, SystemTime))
+        ensures
+            issued.0.inv(),
+            forall|actor: IpAddr| #[trigger] is_usable(issued.0.nonces(), issued.1@, actor, "7"@, instant(issued.2)) == is_first(actor),
+            issued.0.nonces().contains_key(issued.1@),
+            issued.0.nonces()[issued.1@].expires == instant(issued.2),
+            issued.0.nonces()[issued.1@].session == "7"@,
+            is_first(issued.0.nonces()[issued.1@].actor),
+            !issued.0.nonces()[issued.1@].held,
+    {
+        let mut state = State::new();
+        match state.mint(first(), "7", SystemTime::now(), seconds(300), 4) {
+            Ok((nonce, expires)) => (state, nonce, expires),
+            Err(_) => no_nonce(),
+        }
+    }
+
+    // TRUSTED: test fixture; ends the test, as a fresh state always has room for a nonce.
+    #[verifier::external_body]
+    fn no_nonce() -> (never: (State, String, SystemTime))
+        ensures false,
+    {
+        panic!("a fresh state mints")
+    }
+
+    /// The address that [first] returns.
+    uninterp spec fn first_address() -> IpAddr;
+
+    /// The actor is the one that [first] returns.
+    spec fn is_first(actor: IpAddr) -> bool {
+        actor == first_address()
+    }
+
+    // TRUSTED: test fixture; always the same address.
+    #[verifier::external_body]
+    fn first() -> (actor: IpAddr)
+        ensures is_first(actor),
+    {
+        IpAddr::V6(Ipv6Addr::new(0xfd5a, 0x5052, 0, 0, 0, 0, 0, 0x10))
+    }
+
+    // TRUSTED: test fixture; another address than [first]'s.
+    #[verifier::external_body]
+    fn other() -> (actor: IpAddr)
+        ensures !is_first(actor),
+    {
+        IpAddr::V6(Ipv6Addr::new(0xfd5a, 0x5052, 0, 0, 0, 0, 0, 0x11))
+    }
+
+    /// pdd_spot: a nonce works once: not while a login holds it, and not once it is spent.
+    #[test]
+    fn spot_works_once() {
+        let (mut state, nonce, at) = one_nonce();
+        runtime_assert(state.reserve(nonce.as_str(), &first(), "7", at));
+        runtime_assert(!state.reserve(nonce.as_str(), &first(), "7", at));
+        state.spend(nonce.as_str());
+        runtime_assert(!state.reserve(nonce.as_str(), &first(), "7", at));
+        state.hand_back(nonce.as_str());
+        runtime_assert(!state.reserve(nonce.as_str(), &first(), "7", at));
+    }
+
+    /// pdd_spot: a nonce presented by another actor or in another session is refused, and gone for its owner too.
+    #[test]
+    fn spot_bound_to_actor_and_session() {
+        proof { reveal_strlit("7"); reveal_strlit("8"); }
+        let (mut state, nonce, at) = one_nonce();
+        runtime_assert(!state.reserve(nonce.as_str(), &other(), "7", at));
+        runtime_assert(!state.reserve(nonce.as_str(), &first(), "7", at));
+        let (mut state, nonce, at) = one_nonce();
+        runtime_assert(!state.reserve(nonce.as_str(), &first(), "8", at));
+        runtime_assert(!state.reserve(nonce.as_str(), &first(), "7", at));
+    }
+
+    /// pdd_spot: a nonce handed back works again, and one whose time has passed doesn't.
+    #[test]
+    fn spot_handed_back_until_expiry() {
+        let (mut state, nonce, at) = one_nonce();
+        runtime_assert(state.reserve(nonce.as_str(), &first(), "7", at));
+        state.hand_back(nonce.as_str());
+        runtime_assert(state.reserve(nonce.as_str(), &first(), "7", at));
+        state.hand_back(nonce.as_str());
+        runtime_assert(!state.reserve(nonce.as_str(), &first(), "7", later(at, seconds(1))));
+    }
+
+    /// pdd_spot: another actor's guess at a nonce that a login holds takes nothing from that login.
+    #[test]
+    fn spot_held_nonce_stays() {
+        let (mut state, nonce, at) = one_nonce();
+        runtime_assert(state.reserve(nonce.as_str(), &first(), "7", at));
+        runtime_assert(!state.reserve(nonce.as_str(), &other(), "7", at));
+        state.hand_back(nonce.as_str());
+        runtime_assert(state.reserve(nonce.as_str(), &first(), "7", at));
+    }
+
+    /// pdd_refute: a held nonce doesn't work a second time.
+    #[cfg(pdd_refute = "nonce_works_twice")]
+    #[test]
+    fn refute_nonce_works_twice() {
+        let (mut state, nonce, at) = one_nonce();
+        let _held = state.reserve(nonce.as_str(), &first(), "7", at);
+        runtime_assert(state.reserve(nonce.as_str(), &first(), "7", at)); // must fail: nonce_works_twice
+    }
+
+    /// pdd_refute: a spent nonce can't be handed back.
+    #[cfg(pdd_refute = "spent_nonce_returns")]
+    #[test]
+    fn refute_spent_nonce_returns() {
+        let (mut state, nonce, at) = one_nonce();
+        state.spend(nonce.as_str());
+        state.hand_back(nonce.as_str());
+        runtime_assert(state.reserve(nonce.as_str(), &first(), "7", at)); // must fail: spent_nonce_returns
+    }
+
+    /// pdd_refute: a nonce doesn't work for another actor.
+    #[cfg(pdd_refute = "nonce_for_another")]
+    #[test]
+    fn refute_nonce_for_another() {
+        let (mut state, nonce, at) = one_nonce();
+        runtime_assert(state.reserve(nonce.as_str(), &other(), "7", at)); // must fail: nonce_for_another
+    }
+
+    /// pdd_refute: a nonce doesn't work after its expiry.
+    #[cfg(pdd_refute = "late_nonce_works")]
+    #[test]
+    fn refute_late_nonce_works() {
+        let (mut state, nonce, at) = one_nonce();
+        runtime_assert(state.reserve(nonce.as_str(), &first(), "7", later(at, seconds(1)))); // must fail: late_nonce_works
+    }
+
+    /// pdd_spot: what each part of the contract of `mint` says, spelled out: the new nonce is free and for its actor and
+    /// session, nobody else's is touched, and an older session gets none.
+    proof fn spot_mint_says(before: Map<Seq<char>, Issued>, new: Seq<char>, others: Seq<char>, actor: IpAddr, now: int, until: int)
+        requires
+            before.contains_key(others), others != new, before[others].actor != actor, now <= before[others].expires,
+            now <= until,
+    {
+        let after = current_nonces(before, actor, "7"@, now).insert(new, Issued { actor, session: "7"@, expires: until, held: false });
+        assert(is_usable(after, new, actor, "7"@, now));
+        assert(after.contains_key(others) && after[others] == before[others]);
+        let old = before.insert(new, Issued { actor, session: "8"@, expires: until, held: false });
+        assert(epoch_of("8"@) > epoch_of("7"@) ==> newer_session(unexpired(old, now), actor, "7"@)) by {
+            assert(unexpired(old, now).contains_key(new));
+        }
+        reveal_strlit("7");
+        reveal_strlit("8");
+        assert("7"@[0] != "8"@[0]);
+        assert(!current_nonces(old, actor, "7"@, now).contains_key(new));
+        assert(!unexpired(old, until + 1).contains_key(new));
+    }
+
+    } // verus!
 }

@@ -37,11 +37,13 @@ pub mod key {
     pub const ACTOR_HASH: &'static str = "zpr.actor_hash";
     }
 
+    vstd::prelude::verus! {
     /// Per-connection session id, minted by the VS at authenticate/reconnect
     /// time (zipline#123, PR #41 review): binds a VS-API handle to the exact
     /// authenticated session so a revoked capability cannot ride address
     /// reuse or a reconnect back to life.
-    pub const SESSION: &str = "zpr.session";
+    pub const SESSION: &'static str = "zpr.session";
+    }
 
     vstd::prelude::verus! {
     /// CN value
@@ -59,9 +61,11 @@ pub mod key {
     pub const USER_AUTHORITY: &'static str = "user.zpr.authority";
     }
 
+    vstd::prelude::verus! {
     /// Value of [DEVICE_AUTHORITY] set by the VS's built-in RSA bootstrap-key
     /// authentication path.
-    pub const AUTHORITY_METHOD_BOOTSTRAP: &str = "zpr-bootstrap";
+    pub const AUTHORITY_METHOD_BOOTSTRAP: &'static str = "zpr-bootstrap";
+    }
 
     vstd::prelude::verus! {
     /// "zpr.config_id"
